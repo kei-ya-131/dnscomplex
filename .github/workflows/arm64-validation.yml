@@ -37,9 +37,9 @@ jobs:
           tar -xf "$staging/adguardhome" -C "$staging"
           unzip -q "$staging/xray" -d "$staging/xr"
           install -m 0755 "$staging/sb/usr/bin/sing-box" /usr/local/bin/sing-box
-          smartdns=$(find "$staging/sd" -type f -name smartdns -perm /111 -print -quit)
-          test -n "$smartdns"
-          install -m 0755 "$smartdns" /usr/local/bin/smartdns
+          # Preserve the package's loader and sibling libraries.
+          cp -a "$staging/sd/usr/local/lib/smartdns" /usr/local/lib/smartdns
+          ln -s /usr/local/lib/smartdns/run-smartdns /usr/local/bin/smartdns
           install -D -m 0755 "$staging/AdGuardHome/AdGuardHome" /opt/AdGuardHome/AdGuardHome
           install -m 0755 "$staging/xr/xray" /usr/local/bin/xray
           mkdir -p output/arm64-build
