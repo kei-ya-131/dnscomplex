@@ -86,6 +86,7 @@ dnscomplex Debian 13 one-arm split gateway installer
 
 Usage:
   ./install.sh [--config FILE] [--dry-run] [--yes]
+  ./install.sh --routeros-dns-relay {install|remove|render-routeros} [args]
   ./install.sh --help
 
 Options:
@@ -1020,6 +1021,17 @@ install_singbox_release() {
   local tmp
   tmp=$(mktemp -d) || return 1
   download_install_asset sing-box "$tmp/sing-box.deb" || return 1
+  if [[ ${keep_live_dataplane:-0} == 1 ]]; then
+    if dpkg-deb -x "$tmp/sing-box.deb" "$tmp/payload" &&
+       [[ "$(dpkg-query -W -f='${Status} ${Version}' sing-box 2>/dev/null)" ==           "install ok installed $(dpkg-deb -f "$tmp/sing-box.deb" Version)" ]] &&
+       cmp -s /usr/bin/sing-box "$tmp/payload/usr/bin/sing-box" &&
+       cmp -s /usr/lib/systemd/system/sing-box.service "$tmp/payload/usr/lib/systemd/system/sing-box.service"; then
+      rm -rf "$tmp"
+      return 0
+    fi
+    keep_live_dataplane=0
+    close_existing_lan_alias_before_render
+  fi
   DEBIAN_FRONTEND=noninteractive dpkg --force-confdef --force-confold -i "$tmp/sing-box.deb" || \
     DEBIAN_FRONTEND=noninteractive apt-get \
       -o Dpkg::Options::=--force-confdef \
@@ -1048,6 +1060,16 @@ install_xray_release() {
   tmp=$(mktemp -d) || return 1
   download_install_asset xray "$tmp/xray.zip" || return 1
   unzip -q "$tmp/xray.zip" -d "$tmp/xray"
+  if (( ${keep_live_dataplane:-0} )); then
+    if cmp -s "$tmp/xray/xray" /usr/local/bin/xray &&
+       cmp -s "$tmp/xray/geoip.dat" /usr/local/share/xray/geoip.dat &&
+       cmp -s "$tmp/xray/geosite.dat" /usr/local/share/xray/geosite.dat; then
+      rm -rf "$tmp"
+      return 0
+    fi
+    keep_live_dataplane=0
+    close_existing_lan_alias_before_render
+  fi
   install -m 0755 "$tmp/xray/xray" /usr/local/bin/xray
   install -d -m 0755 /usr/local/share/xray
   [[ -f "$tmp/xray/geoip.dat" ]] && install -m 0644 "$tmp/xray/geoip.dat" /usr/local/share/xray/geoip.dat
@@ -1873,7 +1895,7 @@ EOF
 render_adguard_auth() {
   write_file /usr/local/lib/dnscomplex-config/adguard-auth.py <<'ADGUARD_AUTH'
 #!/usr/bin/env python3
-"""Keep AdGuard's native users across all dnscomplex configuration renders."""
+"""Preserve AdGuard users and installed filtering policy during configuration renders."""
 import argparse
 import os
 from pathlib import Path
@@ -1942,9 +1964,36 @@ def initial_password():
     return password
 
 
+class ConfigDumper(yaml.SafeDumper):
+    def increase_indent(self, flow=False, indentless=False):
+        return super().increase_indent(flow, False)
+
+
+def replace_config_fields(text, node, fields):
+    # Replace only selected top-level fields so the runtime renderer can still
+    # edit its own DNS blocks using the existing indentation.
+    spans = {}
+    for key, value in node.value:
+        if key.value in fields:
+            end = value.end_mark.index
+            while end < len(text) and text[end] in ' \t':
+                end += 1
+            if end < len(text) and text[end] == '\n':
+                end += 1
+            spans[key.value] = (key.start_mark.index, end)
+    for name, (start, end) in sorted(spans.items(), key=lambda field: field[1][0], reverse=True):
+        block = yaml.dump({name: fields[name]}, Dumper=ConfigDumper, sort_keys=False, allow_unicode=True)
+        text = text[:start] + block + text[end:]
+    missing = {name: value for name, value in fields.items() if name not in spans}
+    if missing:
+        text = text.rstrip() + '\n' + yaml.dump(missing, Dumper=ConfigDumper, sort_keys=False, allow_unicode=True)
+    return text
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--candidate')
+    parser.add_argument('--preserve-filtering', action='store_true')
     parser.add_argument('--existing', required=True)
     parser.add_argument('--output')
     parser.add_argument('--check', action='store_true')
@@ -1967,22 +2016,20 @@ def main():
             import bcrypt
             password = initial_password()
             users = [{'name': 'admin', 'password': bcrypt.hashpw(password, bcrypt.gensalt(rounds=10)).decode()}]
-        block = yaml.safe_dump({'users': users}, sort_keys=False, allow_unicode=True)
-        # Only replace the users field, retaining other renderer-owned formatting.
-        field = next(((key, value) for key, value in node.value if key.value == 'users'), None)
-        if field:
-            key, value = field
-            end = value.end_mark.index
-            while end < len(text) and text[end] in ' \t':
-                end += 1
-            if end < len(text) and text[end] == '\n':
-                end += 1
-            text = text[:key.start_mark.index] + block + text[end:]
-        else:
-            text = text.rstrip() + '\n' + block
+        fields = {'users': users}
+        if args.preserve_filtering:
+            for name in ('filters', 'whitelist_filters', 'filtering'):
+                if name in existing:
+                    fields[name] = existing[name]
+            if 'user_rules' in existing:
+                rules = existing['user_rules']
+                if not isinstance(rules, list) or not all(isinstance(rule, str) for rule in rules):
+                    raise AuthError('user rules must be a list of strings')
+                fields['user_rules'] = list(dict.fromkeys(candidate.get('user_rules', []) + rules))
+        text = replace_config_fields(text, node, fields)
         final = yaml.load(text, Loader=UniqueLoader)
-        if users_from(final) != users:
-            raise AuthError('user publication mismatch')
+        if any(final.get(name) != value for name, value in fields.items()):
+            raise AuthError('configuration publication mismatch')
         output = Path(args.output)
         output.parent.mkdir(parents=True, exist_ok=True)
         fd, temporary = tempfile.mkstemp(prefix='.adguard-auth.', dir=output.parent)
@@ -2098,7 +2145,7 @@ schema_version: 34
 EOF
   } >"$candidate" || exit 1
   printf '%s' "$DNSCOMPLEX_WEB_PASSWORD" | python3 "$auth" \
-    --candidate "$candidate" --existing "$target" --output "$target"
+    --preserve-filtering --candidate "$candidate" --existing "$target" --output "$target"
 )
 
 render_adguard_service() {
@@ -3140,7 +3187,22 @@ restore_service_state_file() {
     [[ -n "$enabled" && -n "$active" ]] || continue
     case "$active" in
       active|activating|reloading)
-        systemctl restart "$unit" || failed=1
+        case "$unit" in
+          nftables.service)
+            if [[ -n "${DNSCOMPLEX_RESTORE_HANDOFF_RULES:-}" ]]; then
+              cat -- /etc/nftables.conf "$DNSCOMPLEX_RESTORE_HANDOFF_RULES" | nft -f - || failed=1
+            else
+              systemctl restart "$unit" || failed=1
+            fi
+            ;;
+          # Quiescing stopped these units. Dependencies may already be
+          # starting them again, so join that work instead of interrupting it.
+          dnscomplex-ipsec-ready.service|dnscomplex-routing.service)
+            # An older manager can race the strongSwan start action.
+            systemctl start "$unit" || systemctl start "$unit" || failed=1
+            ;;
+          *) systemctl restart "$unit" || failed=1 ;;
+        esac
         ;;
       inactive|failed|deactivating|maintenance|unknown)
         systemctl stop "$unit" || failed=1
@@ -4421,28 +4483,50 @@ def reserved(first):
     return f'{first}-{first + SPAN - 1}'
 
 
+def rsc_quote(value):
+    """Quote script text without expanding RouterOS variables at import time."""
+    return '"' + value.replace('\\', '\\\\').replace('"', '\\"').replace(
+        '$', '\\$').replace('\r', '\\r').replace('\n', '\\n') + '"'
+
+
 def render(args):
+    if args.trial_seconds is not None and (not args.group_member or not 30 <= args.trial_seconds <= 900):
+        raise ValueError('a group member trial must be between 30 and 900 seconds')
     if args.client in (args.router, args.vm) or args.router == args.vm:
         raise ValueError('client, RouterOS and VM addresses must be different')
-    if args.rule == 'dnscomplex-policy-to-vm' or args.rule.startswith(PREFIX):
+    if args.rule == 'dnscomplex-policy-to-vm' or args.rule.startswith((PREFIX, 'dnscomplex-peer-')):
         raise ValueError('an existing dedicated client rule is required')
-    name = PREFIX + 'health'
+    prefix = f"dnscomplex-peer-{args.client.replace('.', '-')}-" if args.group_member else PREFIX
+    name = prefix + 'health'
+    trial = secrets.token_hex(8) if args.trial_seconds else ''
+    marker = f'dc-route-trial-{trial}'
+    # Parameter equality does not grant an old probe/remover ownership of a reinstall.
+    generation = secrets.token_bytes(16)
     profile = hashlib.sha256(repr(tuple(sorted(
-        (key, value) for key, value in vars(args).items() if key != 'output'
-    ))).encode()).hexdigest()
+        (key, value) for key, value in vars(args).items() if key not in ('output', 'group_member', 'vm_interface', 'trial_seconds')
+        and (key != 'report_port' or value != REPORT_PORT)
+    ))).encode() + generation).hexdigest()
+    ledger = f'dc-import-{profile[:32]}'
+    remove_prefix = f'dc-remove-{profile[:32]}-'
+    commit_prefix = f'dc-commit-{profile[:32]}-'
     scope = f'src-address={args.client} src-mac-address={args.mac}'
     primary = (f'[/ip firewall mangle find where comment="{args.rule}" and chain=prerouting '
                f'and action=mark-routing and src-address="{args.client}" '
                f'and src-mac-address="{args.mac}" and new-routing-mark="{args.table}"]')
-    queries = (f'[find where comment="{PREFIX}query-udp" '
-               f'or comment="{PREFIX}query-tcp"]')
+    queries = (f'[find where comment="{prefix}query-udp" '
+               f'or comment="{prefix}query-tcp"]')
     restore = f':if ([:len $primary] = 1) do={{ /ip firewall mangle set $primary disabled=no }}'
     cleanup = [
         f'/system scheduler remove [find where name="{name}"]',
-        f'/ip firewall nat remove [find where comment~"^{PREFIX}"]',
-        f'/ip firewall mangle remove [find where comment="{PREFIX}probe-route"]',
+        f'/ip firewall nat remove [find where comment~"^{prefix}"]',
+        f'/ip firewall mangle remove [find where comment="{prefix}probe-route"]',
         f'/system script remove [find where name="{name}"]',
+        f'/system script remove [find where name~"^{remove_prefix}"]',
+        f'/system script remove [find where name~"^{commit_prefix}"]',
     ]
+    marker_match = f'[/system script find where name="{marker}"]'
+    if trial:
+        cleanup.append(f'/system script remove {marker_match}')
     remove = [
         '{',
         f':if ([:len [/system scheduler find where name="{name}" and comment="{profile}"]] = 1) do={{',
@@ -4463,14 +4547,31 @@ def render(args):
         'do={ :error "routing table did not match" }',
         f':if ([:len [/system scheduler find where name="{name}"]] > 0 || '
         f'[:len [/system script find where name="{name}"]] > 0 || '
-        f'[:len [/ip firewall nat find where comment~"^{PREFIX}"]] > 0 || '
-        f'[:len [/ip firewall mangle find where comment~"^{PREFIX}"]] > 0) '
+        f'[:len [/ip firewall nat find where comment~"^{prefix}"]] > 0 || '
+        f'[:len [/ip firewall mangle find where comment~"^{prefix}"]] > 0) '
         'do={ :error "remove the existing client failover profile first" }',
+        f':if ([:len [/ip firewall mangle find where src-address="{args.client}" '
+        'and comment~"^dnscomplex-(client|peer)-.*probe-route"]] > 0) '
+        'do={ :error "client already has a failover probe route" }',
+        f':local ledger [/system script find where name="{ledger}"]',
+        f':if ([:len $ledger] = 0) do={{ /system script add name="{ledger}" '
+        f'source="# artifact {profile}" comment="0" policy=read,write,test; '
+        f':set ledger [/system script find where name="{ledger}"] }}',
+        f':if ([/system script get $ledger source] != "# artifact {profile}") '
+        'do={ :error "installation ledger owner did not match" }',
+        ':local serial [:tonum [/system script get $ledger comment]]',
+        ':if ([:typeof $serial] != "num" || $serial < 0 || $serial >= 2147483647) '
+        'do={ :error "invalid installation serial" }',
+        ':set serial ($serial + 1)',
+        '/system script set $ledger comment=[:tostr $serial]',
+        f':local instance "{profile}"',
+        f':if ($serial > 1) do={{ :set instance ("{profile}." . $serial) }}',
+        f':local remover ("{remove_prefix}" . $serial)',
         ':onerror failure in={',
         '/ip firewall mangle add chain=prerouting action=mark-routing '
         f'{scope} dst-address={args.target} protocol=tcp src-port={reserved(WEB_PORT)} '
         f'dst-port={args.port} new-routing-mark={args.table} passthrough=no '
-        f'place-before=$primary comment="{PREFIX}probe-route"',
+        f'place-before=$primary comment="{prefix}probe-route"',
     ]
     # Reserve independent upstream probes so the router can prove recovery while
     # operational queries and routes remain in fallback.
@@ -4480,46 +4581,166 @@ def render(args):
             install.append(
                 f'/ip firewall nat add chain=srcnat action=src-nat src-address={args.client} '
                 f'dst-address={args.vm} protocol={proto}{match} dst-port=53 to-addresses={args.router} '
-                f'comment="{PREFIX}return-{role}-{proto}"'
+                f'comment="{prefix}return-{role}-{proto}"'
             )
             install.append(
                 f'/ip firewall nat add chain=dstnat action=dst-nat {scope} dst-address={args.router} '
                 f'protocol={proto}{match} dst-port=53 to-addresses={args.vm} to-ports=53 '
-                f'comment="{PREFIX}{role}-{proto}" disabled={"yes" if role == "query" else "no"}'
+                f'comment="{prefix}{role}-{proto}" disabled={"yes" if role == "query" else "no"}'
             )
-    install.extend([
-        f'/system script add name="{name}" policy=read,write,test source={{',
+    probe = [
         f'    :local primary {primary}',
         '    :local healthy false',
         '    :if ([:len $primary] = 1) do={',
         '        :do {',
         f'            /tool fetch url="http://{args.vm}:{args.metrics_port}{args.health_path}" '
         'keep-result=no idle-timeout=2s http-max-redirect-count=0',
-        f'            /tool fetch url="http://{args.client}:{REPORT_PORT}/client-health" '
+        f'            /tool fetch url="http://{args.client}:{args.report_port}/client-health" '
         f'src-address={args.router} keep-result=no idle-timeout=2s http-max-redirect-count=0',
         '            :set healthy true',
         '        } on-error={}',
         '    }',
-        '    :if ($healthy) do={',
-        '        /ip firewall mangle set $primary disabled=no',
-        f'        /ip firewall nat enable {queries}',
-        '    } else={',
-        f'        /ip firewall nat disable {queries}',
-        '        :if ([:len $primary] = 1) do={ /ip firewall mangle set $primary disabled=yes }',
+        # Fetch yields to other jobs. Expiry/removal may finish while it waits.
+        # Only the scheduler generation that started this probe may publish.
+        f'    :if ([:len [/system scheduler find where name="{name}" and comment=$instance]] = 1) do={{',
+        '        :if ($healthy) do={',
+        '            /ip firewall mangle set $primary disabled=no',
+        f'            /ip firewall nat enable {queries}',
+        '        } else={',
+        f'            /ip firewall nat disable {queries}',
+        '            :if ([:len $primary] = 1) do={ /ip firewall mangle set $primary disabled=yes }',
+        '        }',
         '    }',
-        '}',
+    ]
+    # The stored source captures this import's identity before a job can queue.
+    probe_source = ('(' + rsc_quote(':local instance "') + ' . $instance . ' +
+                    rsc_quote('"\n' + '\n'.join(probe)) + ')')
+    before, separator, after = '\n'.join(remove).partition(profile)
+    assert separator
+    remove_source = '(' + rsc_quote(before) + ' . $instance . ' + rsc_quote(after) + ')'
+    install.extend([
+        f'/system script add name="{name}" policy=read,write,test source={probe_source}',
+        f'/system script add name=$remover comment=$instance policy=read,write,test source={remove_source}',
         f'/system scheduler add name="{name}" interval=4s start-time=startup '
-        f'on-event="{name}" policy=read,write,test comment="{profile}"',
+        f'on-event="{name}" policy=read,write,test comment=$instance',
+    ])
+    commit = [
+        f':if ([:len [/system scheduler find where name="{name}" and comment="{profile}"]] = 1) '
+        f'do={{ /system script remove {marker_match} }}',
+    ]
+    if trial:
+        before, _, after = '\n'.join(commit).partition(profile)
+        commit_source = '(' + rsc_quote(before) + ' . $instance . ' + rsc_quote(after) + ')'
+        expiry_source = ('(' + rsc_quote(
+            f':delay {args.trial_seconds}s\n:if ([:len {marker_match}] = 1) do={{\n') +
+            ' . ' + remove_source + ' . ' + rsc_quote('\n}') + ')')
+        install.extend([
+            f'/system script add name="{marker}" source="" policy=read,write,test',
+            f'/system script add name=("{commit_prefix}" . $serial) comment=$instance '
+            f'policy=read,write,test source={commit_source}',
+            f':execute script={expiry_source}',
+            f':put ("COMMIT_COMMAND=/system script run {commit_prefix}" . $serial)',
+        ])
+    install.extend([
+        ':put ("REMOVE_COMMAND=/system script run " . $remover)',
         '} do={',
+        f':if ([:len [/system scheduler find where name="{name}"]] = 0 || '
+        f'[:len [/system scheduler find where name="{name}" and comment=$instance]] = 1) do={{',
         *cleanup,
-        f'{restore}',
+        restore,
+        '}',
         ':error $failure',
         '}',
         '}',
     ])
     args.output.mkdir(parents=True, exist_ok=True)
-    for filename, lines in (('install.rsc', install), ('remove.rsc', remove)):
+    assets = [('install.rsc', install), ('remove.rsc', remove)]
+    if trial:
+        assets.append(('commit.rsc', commit))
+    if args.group_member:
+        route = args.output / 'return-route.sh'
+        route.write_text(return_route(args, trial), encoding='utf-8')
+        route.chmod(0o755)
+        instructions = ['Run return-route.sh install on the dnscomplex VM before importing install.rsc.',
+                        'Save the REMOVE_COMMAND printed by each import; run that command to remove its installation.',
+                        'remove.rsc belongs only to the first import serial of this rendered artifact.',
+                        'After RouterOS removal, run return-route.sh remove on the VM.',
+                        'Keep dc-import-* ledger scripts so reused install.rsc files cannot repeat an old identity.']
+        if trial:
+            instructions.append('To keep the trial: run its printed COMMIT_COMMAND and return-route.sh commit before expiry. commit.rsc targets the first serial only.')
+        assets.append(('README.txt', instructions))
+    for filename, lines in assets:
         (args.output / filename).write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+
+def return_route(args, trial):
+    """Generate a systemd unit owner for the VM side of one client profile."""
+    unit = f'dnscomplex-return-{args.client.replace(".", "-")}.service'
+    timer = f'dnscomplex-return-trial-{trial}' if trial else ''
+    return f'''#!/bin/bash
+set -Eeuo pipefail
+[[ $EUID == 0 ]]
+unit={unit}
+file="/etc/systemd/system/$unit"
+timer={timer!r}
+owner={trial!r}
+client={args.client}/32
+gateway={args.router}
+iface={args.vm_interface}
+definition() {{
+  cat <<'UNIT'
+[Unit]
+Description=dnscomplex RouterOS return route for {args.client}
+# Ownership: {trial}
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/ip route add {args.client}/32 via {args.router} dev {args.vm_interface} proto 186
+ExecStop=/usr/sbin/ip route del {args.client}/32 via {args.router} dev {args.vm_interface} proto 186
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+}}
+exec 9>"/run/lock/$unit.lock"
+flock -x 9
+owned() {{ test -f "$file" && cmp -s "$file" <(definition); }}
+case "${{1:-}}" in
+  install)
+    [[ ! -e "$file" && -z "$(ip -4 route show table main exact "$client")" ]]
+    ip -4 route get "$gateway" oif "$iface" >/dev/null
+    (set -o noclobber; definition >"$file")
+    trap 'systemctl stop "$unit" 2>/dev/null || true; if [[ -n "$timer" ]]; then systemctl stop "$timer.timer" 2>/dev/null || true; fi; rm -f "$file"; systemctl daemon-reload' ERR
+    systemctl daemon-reload
+    if [[ -n "$timer" ]]; then
+      systemd-run --quiet --unit="$timer" --on-active={args.trial_seconds or 1}s --timer-property=AccuracySec=1s \\
+        /bin/bash -ec 'exec 9>"/run/lock/$1.lock"; flock -x 9; if grep -Fxq "# Ownership: $3" "$2" 2>/dev/null && ! systemctl is-enabled --quiet "$1"; then systemctl disable --now "$1"; rm -f "$2"; systemctl daemon-reload; fi' _ "$unit" "$file" "$owner"
+      systemctl start "$unit"
+    else
+      systemctl enable --now "$unit"
+    fi
+    trap - ERR
+    ;;
+  commit)
+    owned
+    systemctl is-active --quiet "$unit"
+    systemctl enable --no-reload "$unit"
+    if [[ -n "$timer" ]]; then systemctl stop "$timer.timer"; fi
+    ;;
+  remove)
+    if [[ -n "$timer" ]]; then systemctl stop "$timer.timer" 2>/dev/null || true; fi
+    [[ -e "$file" ]] || exit 0
+    owned
+    systemctl disable --now "$unit"
+    rm -f "$file"
+    systemctl daemon-reload
+    ;;
+  *) printf '%s\\n' 'Usage: return-route.sh install|commit|remove' >&2; exit 2 ;;
+esac
+'''
 
 
 def read_exact(sock, size):
@@ -4599,7 +4820,7 @@ def probe(args):
                 offset = (offset + 1) % SPAN
                 stop.wait(max(0, 2.5 - (time.monotonic() - started)))
 
-    with ThreadingHTTPServer((args.client, REPORT_PORT), Report) as server:
+    with ThreadingHTTPServer((args.client, args.report_port), Report) as server:
         worker = threading.Thread(target=monitor)
         worker.start()
         deadline = None
@@ -4629,11 +4850,16 @@ def main():
         child.add_argument('--target', type=ipv4, required=True)
         child.add_argument('--host', type=hostname, required=True)
         child.add_argument('--port', type=port_number, default=443)
+        child.add_argument('--report-port', type=port_number, default=REPORT_PORT)
     renderer.add_argument('--mac', type=mac_address, required=True)
     renderer.add_argument('--rule', type=identifier, required=True)
     renderer.add_argument('--table', type=identifier, required=True)
     renderer.add_argument('--output', type=Path, required=True)
     renderer.add_argument('--test-ports', type=test_ports)
+    renderer.add_argument('--vm-interface', type=identifier, default='ens18')
+    renderer.add_argument('--trial-seconds', type=int)
+    renderer.add_argument('--group-member', action='store_true',
+                          help='give this client its own scripts and rules on a shared router')
     renderer.set_defaults(vm=DEFAULT_VM, metrics_port=DEFAULT_METRICS_PORT, health_path=DEFAULT_HEALTH_PATH)
     agent.add_argument('--scheme', choices=('https', 'http'), default='https')
     agent.add_argument('--lifetime', type=int, default=0, help='stop after this many seconds; 0 runs until stopped')
@@ -4656,17 +4882,479 @@ PY_ROUTEROS_CLIENT
   chmod_target 0755 /usr/local/lib/dnscomplex-routeros/client.py
 }
 
+routeros_dns_relay_source() {
+  cat <<'PY_ROUTEROS_DNS_RELAY'
+#!/usr/bin/env python3
+"""Forward DNS to a primary, retrying unanswered queries on a separate resolver."""
+import argparse
+import ipaddress
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import secrets
+import socket
+import socketserver
+import struct
+import threading
+import time
+
+PRIMARY_BUDGET = 0.55
+QUERY_BUDGET = 1.15
+CLIENT_IDLE = 3.0
+
+
+def read_wire(sock, length, deadline):
+    result = bytearray()
+    while len(result) < length:
+        sock.settimeout(max(0.001, deadline - time.monotonic()))
+        part = sock.recv(length - len(result))
+        if not part:
+            raise EOFError
+        result.extend(part)
+        if time.monotonic() >= deadline:
+            raise TimeoutError
+    return bytes(result)
+
+
+def frame(message):
+    return struct.pack("!H", len(message)) + message
+
+
+def exchange(query, address, tcp, deadline):
+    socktype = socket.SOCK_STREAM if tcp else socket.SOCK_DGRAM
+    with socket.socket(socket.AF_INET, socktype) as upstream:
+        upstream.settimeout(max(0.001, deadline - time.monotonic()))
+        upstream.connect(address)
+        upstream.settimeout(max(0.001, deadline - time.monotonic()))
+        upstream.sendall(frame(query) if tcp else query)
+        while time.monotonic() < deadline:
+            if tcp:
+                size, = struct.unpack("!H", read_wire(upstream, 2, deadline))
+                answer = read_wire(upstream, size, deadline)
+            else:
+                upstream.settimeout(max(0.001, deadline - time.monotonic()))
+                answer = upstream.recv(65535)
+            if (
+                time.monotonic() < deadline and len(answer) >= 12
+                and answer[:2] == query[:2]
+                and answer[2] & 0xF8 == 0x80
+            ):
+                return answer
+    raise TimeoutError
+
+
+def resolve(query, tcp, primary, fallback, primary_budget=PRIMARY_BUDGET):
+    if len(query) < 12 or query[2] & 0xF8 or query[4:6] != b"\x00\x01":
+        return None
+    deadline = time.monotonic() + QUERY_BUDGET
+    source_id = query[:2]
+    for address, limit in ((primary, deadline - (QUERY_BUDGET - primary_budget)), (fallback, deadline)):
+        if time.monotonic() >= limit:
+            continue
+        upstream_query = secrets.token_bytes(2) + query[2:]
+        try:
+            answer = exchange(upstream_query, address, tcp, limit)
+        except (OSError, EOFError):
+            continue
+        return source_id + answer[2:]
+    # Report failure after both upstreams exhaust the same query deadline.
+    return source_id + b"\x81\x82" + b"\x00" * 8
+
+
+class ScopedServer(socketserver.ThreadingMixIn):
+    daemon_threads = True
+
+    def verify_request(self, request, client_address):
+        return client_address[0] == self.allowed_peer
+
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
+
+    def answer(self, query, tcp):
+        return resolve(query, tcp, self.primary, self.fallback, self.primary_budget)
+
+
+class UM(ScopedServer, socketserver.UDPServer):
+    max_packet_size = 65535
+
+
+class TM(ScopedServer, socketserver.TCPServer):
+    allow_reuse_address = True
+
+
+class UDPHandler(socketserver.BaseRequestHandler):
+    def handle(self):
+        query, transport = self.request
+        answer = self.server.answer(query, False)
+        if answer is not None:
+            transport.sendto(answer, self.client_address)
+
+
+class TCPHandler(socketserver.BaseRequestHandler):
+    def handle(self):
+        try:
+            while True:
+                deadline = time.monotonic() + CLIENT_IDLE
+                size, = struct.unpack("!H", read_wire(self.request, 2, deadline))
+                query = read_wire(self.request, size, deadline)
+                answer = self.server.answer(query, True)
+                if answer is None:
+                    return
+                self.request.settimeout(CLIENT_IDLE)
+                self.request.sendall(frame(answer))
+        except (EOFError, OSError):
+            pass
+
+
+def ipv4(value):
+    return str(ipaddress.IPv4Address(value))
+
+
+def endpoint(value):
+    try:
+        address, port = value.rsplit(":", 1)
+        port = int(port)
+        if not 0 < port < 65536:
+            raise ValueError
+        return ipv4(address), port
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("expected IPv4:port") from exc
+
+
+class HealthHandler(socketserver.BaseRequestHandler):
+    def handle(self):
+        self.request.settimeout(0.5)
+        try:
+            with self.request.makefile("rb") as reader:
+                request = reader.readline(256)
+            if request.startswith(b"GET /healthz HTTP/"):
+                self.request.sendall(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+        except OSError:
+            pass
+
+
+def bounded_int(lo, hi):
+    def convert(value):
+        number = int(value)
+        if not lo <= number <= hi:
+            raise argparse.ArgumentTypeError(f"expected an integer from {lo} to {hi}")
+        return number
+    return convert
+
+
+def configure_serve(parser):
+    parser.add_argument("--listen", type=endpoint, required=True)
+    parser.add_argument("--allow-peer", type=ipv4, required=True)
+    parser.add_argument("--primary", type=endpoint, required=True)
+    parser.add_argument("--fallback", type=endpoint, required=True)
+    parser.add_argument("--primary-timeout-ms", type=bounded_int(100, 950), default=550)
+    parser.add_argument("--health-port", type=bounded_int(1024, 65535))
+
+
+def checked_endpoints(args):
+    addresses = {args.listen, args.primary, args.fallback}
+    if len(addresses) != 3 or args.listen[0].split(".")[0] == "0":
+        raise ValueError("use distinct endpoints and an explicit listening address")
+    if args.health_port and (args.listen[0], args.health_port) in addresses:
+        raise ValueError("health port overlaps a DNS endpoint")
+
+
+def notify_ready():
+    address = os.environ.get("NOTIFY_SOCKET")
+    if address:
+        if address.startswith("@"):
+            address = "\0" + address[1:]
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notifier:
+            notifier.sendto(b"READY=1", address)
+
+
+def serve(args):
+    from contextlib import ExitStack
+
+    checked_endpoints(args)
+    slots = threading.BoundedSemaphore(64)
+    with ExitStack() as stack:
+        udp = stack.enter_context(UM(args.listen, UDPHandler))
+        tcp = stack.enter_context(TM(args.listen, TCPHandler))
+        servers = [udp, tcp]
+        if args.health_port:
+            servers.append(stack.enter_context(TM((args.listen[0], args.health_port), HealthHandler)))
+        for server in servers:
+            server.allowed_peer = args.allow_peer
+            server.primary = args.primary
+            server.fallback = args.fallback
+            server.primary_budget = args.primary_timeout_ms / 1000
+            server.slots = slots
+        workers = [threading.Thread(target=server.serve_forever, daemon=True) for server in servers[1:]]
+        for worker in workers:
+            worker.start()
+        try:
+            notify_ready()
+            udp.serve_forever()
+        finally:
+            for server, worker in zip(servers[1:], workers):
+                server.shutdown()
+                worker.join()
+
+
+SERVICE = "dnscomplex-dns-relay.service"
+UNIT = Path("/etc/systemd/system") / SERVICE
+EXECUTABLE = Path("/usr/local/lib/dnscomplex-routeros/installed-dns-relay.py")
+
+
+def unit_text(args):
+    checked_endpoints(args)
+    config = []
+    for name in ("listen", "allow_peer", "primary", "fallback", "primary_timeout_ms", "health_port"):
+        value = getattr(args, name)
+        if value is not None:
+            config.extend(("--" + name.replace("_", "-"),
+                           f"{value[0]}:{value[1]}" if isinstance(value, tuple) else str(value)))
+    return (
+        "# Managed by dnscomplex-dns-relay\n"
+        "[Unit]\nDescription=DNSComplex DNS relay\nAfter=network-online.target\n"
+        "Wants=network-online.target\n\n[Service]\nType=notify\nTimeoutStartSec=8s\nDynamicUser=yes\n"
+        "NoNewPrivileges=yes\nProtectSystem=strict\nProtectHome=yes\nPrivateTmp=yes\n"
+        "AmbientCapabilities=CAP_NET_BIND_SERVICE\nCapabilityBoundingSet=CAP_NET_BIND_SERVICE\n"
+        "Restart=on-failure\nRestartSec=1s\n"
+        f"ExecStart=/usr/bin/python3 {EXECUTABLE} " + " ".join(config) +
+        "\n\n[Install]\nWantedBy=multi-user.target\n"
+    )
+
+
+def systemctl(*args):
+    subprocess.run(["systemctl", *args], check=True)
+
+
+def install_service(args):
+    if os.geteuid() != 0:
+        raise ValueError("the systemd service installer requires root")
+    unit = unit_text(args)
+    if UNIT.exists() or EXECUTABLE.exists() or UNIT.is_symlink() or EXECUTABLE.is_symlink():
+        raise ValueError("remove the existing relay installation first")
+    EXECUTABLE.parent.mkdir(parents=True, exist_ok=True)
+    created = []
+    try:
+        for path, content in ((EXECUTABLE, Path(__file__).read_bytes()), (UNIT, unit.encode())):
+            with path.open("xb") as stream:
+                created.append(path)
+                stream.write(content)
+        systemctl("daemon-reload")
+        systemctl("enable", "--now", SERVICE)
+        systemctl("is-active", "--quiet", SERVICE)
+    except BaseException:
+        if UNIT in created:
+            subprocess.run(["systemctl", "disable", "--now", SERVICE], check=False)
+        for path in reversed(created):
+            path.unlink(missing_ok=True)
+        subprocess.run(["systemctl", "daemon-reload"], check=False)
+        raise
+
+
+def remove_service(_args):
+    if os.geteuid() != 0:
+        raise ValueError("the systemd service remover requires root")
+    if not UNIT.exists() and not EXECUTABLE.exists():
+        return
+    if UNIT.is_symlink() or EXECUTABLE.is_symlink() or not UNIT.read_text().startswith("# Managed by dnscomplex-dns-relay\n"):
+        raise ValueError("relay service unit ownership did not match")
+    systemctl("disable", "--now", SERVICE)
+    UNIT.unlink()
+    EXECUTABLE.unlink(missing_ok=True)
+    systemctl("daemon-reload")
+
+
+def rsc_quote(text):
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("\n", "\\n") + '"'
+
+
+def render_routeros(args):
+    if len({args.client, args.router, args.ingress[0]}) != 3:
+        raise ValueError("client, router and ingress must be different IPv4 addresses")
+    if args.ingress[1] == args.health_port:
+        raise ValueError("ingress health port overlaps DNS")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,40}", args.interface):
+        raise ValueError("invalid RouterOS interface")
+    if not re.fullmatch(r"(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}", args.mac):
+        raise ValueError("invalid client MAC")
+    name = "dc-dns-" + args.client.replace(".", "-")
+    owner = secrets.token_hex(12)
+    marker = "dc-dns-import-" + owner
+    ingress, port = args.ingress
+    health = (
+        f':local result [/tool fetch url="http://{ingress}:{args.health_port}/healthz" '
+        f'src-address={args.router} output=none as-value duration=2s idle-timeout=1s http-max-redirect-count=0]\n'
+        ':set ready (($result->"status") = "finished")'
+    )
+    current = f'[/system scheduler find where name="{name}" and comment="{owner}"]'
+    rules = f'[/ip firewall nat find where comment~"^{name}-{owner}-"]'
+    redirects = f'[/ip firewall nat find where comment~"^{name}-{owner}-dst-"]'
+    exemptions = f'[/ip firewall mangle find where comment~"^{name}-{owner}-dns-"]'
+    enable = f"/ip firewall mangle enable {exemptions}; /ip firewall nat enable {redirects}"
+    disable = f"/ip firewall nat disable {redirects}; /ip firewall mangle disable {exemptions}"
+    owned = f'[:len {current}] = 1'
+    cleanup = "\n".join((
+        f'/system scheduler remove {current}',
+        f'/ip firewall nat remove {rules}',
+        f'/ip firewall mangle remove {exemptions}',
+        f'/system script remove [find where name="{name}" and comment="{owner}"]',
+    ))
+    body = [f':if (!({owned})) do={{ :exit }}']
+    if args.trial_seconds:
+        # Both checks use RouterOS wall time. Fail closed after a backward jump.
+        body.append(f':if ([:timestamp] >= $deadline || [:timestamp] < $started) do={{ {cleanup}; :exit }}')
+    body.extend((
+        f':if ([/system script job print count-only as-value where script=[:jobname]] > 1) do={{ :exit }}',
+        f':local sample do={{ :local ready false; :do {{ {health} }} on-error={{}}; :return $ready }}',
+        ':local ready false',
+        ':local elapsed [:time { :set ready [$sample] }]',
+        f':if (!({owned})) do={{ :exit }}',
+        f':local rule [:pick {redirects} 0]',
+        ':if ([:len $rule] = 0) do={ :exit }',
+        ':if ($ready != [/ip firewall nat get $rule disabled]) do={ :exit }',
+        ':if ($elapsed < 800ms) do={ :delay (800ms - $elapsed) }',
+        ':if ([$sample] != $ready) do={ :exit }',
+        f':if ({owned}) do={{',
+        *( (f':if ([:timestamp] >= $deadline || [:timestamp] < $started) do={{ {cleanup}; :exit }}',) if args.trial_seconds else () ),
+        f'  :if ($ready) do={{ {enable} }} else={{ {disable} }}',
+        '}',
+    ))
+    script = rsc_quote("\n".join(body))
+    install = [
+        "# Scoped DNS ingress overlay. Existing DHCP, DNS and routing settings stay in place.",
+        "{",
+        f':if ([:len [/system script find where name="{marker}"]] > 0) do={{ :error "generate a new install file" }}',
+        f':if ([:len [/system scheduler find where name="{name}"]] > 0 || [:len [/system script find where name="{name}"]] > 0 || '
+        f'[:len [/ip firewall nat find where comment~"^{name}-"]] > 0 || '
+        f'[:len [/ip firewall mangle find where comment~"^{name}-"]] > 0) do={{ :error "remove previous DNS ingress first" }}' ,
+        ':local ready false',
+        f':do {{ {health} }} on-error={{}}',
+        ':if (!$ready) do={ :error "DNS ingress health check failed" }',
+        ':onerror installError in={',
+    ]
+    for proto in ("udp", "tcp"):
+        install.extend((
+            ':local firstMangle [:pick [/ip firewall mangle find where dynamic=no] 0]',
+            f'/ip firewall mangle add chain=prerouting in-interface={args.interface} src-address={args.client} '
+            f'src-mac-address={args.mac} dst-address={args.router} protocol={proto} dst-port={args.client_port} '
+            f'action=accept disabled=yes comment="{name}-{owner}-dns-{proto}"',
+            f':if ([:len $firstMangle] > 0) do={{ /ip firewall mangle move [find where comment="{name}-{owner}-dns-{proto}"] $firstMangle }}',
+        ))
+        install.append(':local first [:pick [/ip firewall nat find] 0]')
+        install.append(
+            f'/ip firewall nat add chain=srcnat src-address={args.client} dst-address={ingress} '
+            f'protocol={proto} dst-port={port} action=src-nat to-addresses={args.router} '
+            f'comment="{name}-{owner}-src-{proto}"'
+        )
+        install.append(
+            f'/ip firewall nat add chain=dstnat in-interface={args.interface} src-address={args.client} '
+            f'src-mac-address={args.mac} dst-address={args.router} protocol={proto} dst-port={args.client_port} '
+            f'action=dst-nat to-addresses={ingress} to-ports={port} comment="{name}-{owner}-dst-{proto}" '
+            'disabled=yes'
+        )
+        install.append(
+            f':if ([:len $first] > 0) do={{ /ip firewall nat move [find where comment="{name}-{owner}-src-{proto}"] $first; '
+            f'/ip firewall nat move [find where comment="{name}-{owner}-dst-{proto}"] $first }}'
+        )
+    if args.trial_seconds:
+        install.extend((
+            ':local started [:timestamp]',
+            f':local deadline ($started + {args.trial_seconds}s)',
+            f':local body ({rsc_quote(":local started ")} . $started . {rsc_quote(chr(10)+":local deadline ")} . $deadline . {rsc_quote(chr(10))} . {script})',
+        ))
+        script = "$body"
+    install.extend((
+        f'/system script add name="{name}" comment="{owner}" source={script} policy=read,write,test',
+        f'/system scheduler add name="{name}" comment="{owner}" interval=2s start-time=startup on-event="{name}" policy=read,write,test',
+        enable,
+        f'/system script add name="{marker}" source="" comment="{owner}" policy=read',
+        '} do={',
+        cleanup,
+        ':error $installError',
+        '}',
+        '}',
+    ))
+    remove = f'{{\n:if ({owned}) do={{\n{cleanup}\n}}\n}}\n'
+    args.output.mkdir(parents=True, exist_ok=True)
+    for filename, content in (("install.rsc", "\n".join(install)+"\n"), ("remove.rsc", remove)):
+        with (args.output / filename).open("x") as stream:
+            stream.write(content)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    if len(sys.argv) > 1 and sys.argv[1] in ("install", "remove", "render-routeros"):
+        operations = parser.add_subparsers(dest="operation", required=True)
+        install = operations.add_parser("install")
+        configure_serve(install)
+        install.set_defaults(operation_fn=install_service)
+        operations.add_parser("remove").set_defaults(operation_fn=remove_service)
+        render = operations.add_parser("render-routeros")
+        render.add_argument("--router", type=ipv4, required=True)
+        render.add_argument("--client", type=ipv4, required=True)
+        render.add_argument("--mac", required=True)
+        render.add_argument("--interface", required=True)
+        render.add_argument("--ingress", type=endpoint, required=True)
+        render.add_argument("--health-port", type=bounded_int(1024, 65535), required=True)
+        render.add_argument("--trial-seconds", type=bounded_int(20, 900))
+        render.add_argument("--client-port", type=bounded_int(1, 65535), default=53)
+        render.add_argument("--output", type=Path, required=True)
+        render.set_defaults(operation_fn=render_routeros)
+    else:
+        configure_serve(parser)
+        parser.set_defaults(operation_fn=serve)
+    args = parser.parse_args()
+    try:
+        args.operation_fn(args)
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        parser.error(str(exc))
+
+
+if __name__ == "__main__":
+    main()
+PY_ROUTEROS_DNS_RELAY
+}
+
+run_routeros_dns_relay() (
+  local relay_source
+  relay_source=$(mktemp)
+  trap 'rm -f -- "$relay_source"' EXIT
+  routeros_dns_relay_source >"$relay_source"
+  python3 "$relay_source" "$@"
+)
+
 render_routeros() {
   local lan_network
   if [[ "$DEPLOY_MODE" == "routeros-policy" ]]; then
-    local primary_ip secondary_ip health_url primary_url secondary_url
+    local primary_ip secondary_ip health_url primary_url secondary_url route_connection_match=""
     primary_ip=${HA_PRIMARY_IP:-$LINUX_LAN_IPV4}
     secondary_ip=${HA_SECONDARY_IP:-}
     health_url=${HA_HEALTH_URL:-/healthz}
     primary_url="http://${primary_ip}:${DNSCOMPLEX_METRICS_PORT}${health_url}"
     secondary_url="http://${secondary_ip}:${DNSCOMPLEX_METRICS_PORT}${health_url}"
+    routeros_dns_relay_source | write_file /usr/local/lib/dnscomplex-routeros/dns-relay.py
     write_file /var/lib/dnscomplex/routeros.rsc <<EOF
 # RouterOS 7 template for DEPLOY_MODE=routeros-policy.
+# Optional per-client DNS continuity ingress with independent relay and backup.
+# Generate paired install/remove overlays using:
+# python3 /usr/local/lib/dnscomplex-routeros/dns-relay.py render-routeros --help
+# Use the standalone installer on each separate Linux host:
+# bash install.sh --routeros-dns-relay install --help
 # Existing RouterOS DoH: validate its public CA chain before enabling verification.
 # Cloudflare 1.1.1.1 currently requires SSL.com Root Certification Authority ECC.
 # Obtain it from a trusted CA store and confirm certificate DER SHA256:
@@ -4708,8 +5396,26 @@ EOF
 /ip/firewall/address-list/add list=dnscomplex-vm address=$secondary_ip comment=dnscomplex-vm-secondary
 EOF
     fi
+    if [[ -z "$secondary_ip" ]]; then
+      route_connection_match="connection-mark=!dnscomplex-fallback "
+      cat <<'EOF' | append_file /var/lib/dnscomplex/routeros.rsc
+# Optional staging rule for a planned HTTPS handoff. Leave disabled until the
+# backup path and the operator-approved destination addresses have been verified.
+# Add only dedicated default-egress IPv4 addresses to dnscomplex-maintenance-default.
+# Retain the primary route and the normal policy rule while old connections drain.
+/ip/firewall/mangle/add chain=prerouting in-interface=<LAN_BRIDGE_OR_INTERFACE> src-address-list=dnscomplex-clients dst-address-list=dnscomplex-maintenance-default dst-address-type=!local protocol=tcp dst-port=443 tcp-flags=syn,!ack connection-state=new connection-mark=no-mark action=mark-connection new-connection-mark=dnscomplex-fallback passthrough=yes disabled=yes comment=dnscomplex-maintenance-https
+EOF
+    fi
     cat <<EOF | append_file /var/lib/dnscomplex/routeros.rsc
-/ip/firewall/mangle/add chain=prerouting in-interface=<LAN_BRIDGE_OR_INTERFACE> src-address-list=dnscomplex-clients dst-address-list=!dnscomplex-vm action=mark-routing new-routing-mark=dnscomplex passthrough=no comment=dnscomplex-policy-to-vm
+/ip/firewall/mangle/add chain=prerouting in-interface=<LAN_BRIDGE_OR_INTERFACE> src-address-list=dnscomplex-clients dst-address-list=!dnscomplex-vm ${route_connection_match}action=mark-routing new-routing-mark=dnscomplex passthrough=no comment=dnscomplex-policy-to-vm
+EOF
+    if [[ -z "$secondary_ip" ]]; then
+      cat <<'EOF' | append_file /var/lib/dnscomplex/routeros.rsc
+# Keep this rule after the main mark-routing rule. Only fallback SYNs reach it.
+/ip/firewall/mangle/add chain=prerouting in-interface=<LAN_BRIDGE_OR_INTERFACE> src-address-list=dnscomplex-clients dst-address-list=!dnscomplex-vm dst-address-type=!local protocol=tcp tcp-flags=syn,!ack connection-state=new connection-mark=no-mark action=mark-connection new-connection-mark=dnscomplex-fallback passthrough=yes comment=dnscomplex-policy-fallback-tcp
+EOF
+    fi
+    cat <<EOF | append_file /var/lib/dnscomplex/routeros.rsc
 
 # Optional DNS enforcement for the same test clients only. Do not change the
 # whole DHCP network DNS if you want RouterOS to keep working when the VM is down.
@@ -4728,22 +5434,46 @@ EOF
       cat <<EOF | append_file /var/lib/dnscomplex/routeros.rsc
 # dnscomplex-primary-health dnscomplex-fail-open
 /system script add name=dnscomplex-primary-health policy=read,write,test source={
+  # A confirmation fetch may overlap the next scheduled tick.
+  :if ([/system script job print count-only as-value where script=[:jobname]] > 1) do={ :exit }
+  :local primary [/ip route find where comment="dnscomplex-policy-to-vm-primary"]
+  :local marking [/ip firewall mangle find where comment="dnscomplex-policy-to-vm"]
+  :local dnsRules [/ip firewall nat find where comment="dnscomplex-force-dns-udp" or comment="dnscomplex-force-dns-tcp"]
+  :if ([:len \$primary] != 1 || [:len \$marking] != 1) do={ :exit }
+  :local probe do={
+    :local ready false
+    :do {
+      :local result [/tool fetch url="$primary_url" output=none as-value duration=2s idle-timeout=1s http-max-redirect-count=0]
+      :set ready ((\$result->"status") = "finished")
+    } on-error={}
+    :return \$ready
+  }
   :local healthy false
-  :do {
-    /tool fetch url="$primary_url" keep-result=no idle-timeout=2s http-max-redirect-count=0
-    :set healthy true
-  } on-error={}
+  :local probeElapsed [:time { :set healthy [\$probe] }]
+  :local disabled [/ip route get \$primary disabled]
+  # Require two matching results before changing the current primary route.
+  :if (\$healthy = \$disabled) do={
+    # Keep the probe starts at least 800 ms apart.
+    :if (\$probeElapsed < 800ms) do={ :delay (800ms - \$probeElapsed) }
+    :local confirmation [\$probe]
+    :if (\$confirmation != \$healthy) do={ :exit }
+  }
+  :local needsUpdate (\$healthy = \$disabled || \$healthy = [/ip firewall mangle get \$marking disabled])
+  :foreach rule in=\$dnsRules do={
+    :if (\$healthy = [/ip firewall nat get \$rule disabled]) do={ :set needsUpdate true }
+  }
+  :if (\$needsUpdate = false) do={ :exit }
   :if (\$healthy) do={
-    /ip route enable [find where comment="dnscomplex-policy-to-vm-primary"]
-    /ip firewall mangle enable [find where comment="dnscomplex-policy-to-vm"]
-    /ip firewall nat enable [find where comment="dnscomplex-force-dns-udp" or comment="dnscomplex-force-dns-tcp"]
+    /ip route enable \$primary
+    /ip firewall mangle enable \$marking
+    :if ([:len \$dnsRules] > 0) do={ /ip firewall nat enable \$dnsRules }
   } else={
-    /ip firewall mangle disable [find where comment="dnscomplex-policy-to-vm"]
-    /ip firewall nat disable [find where comment="dnscomplex-force-dns-udp" or comment="dnscomplex-force-dns-tcp"]
-    /ip route disable [find where comment="dnscomplex-policy-to-vm-primary"]
+    /ip firewall mangle disable \$marking
+    :if ([:len \$dnsRules] > 0) do={ /ip firewall nat disable \$dnsRules }
+    /ip route disable \$primary
   }
 }
-/system scheduler add name=dnscomplex-primary-health interval=10s start-time=startup on-event=dnscomplex-primary-health policy=read,write,test
+/system scheduler add name=dnscomplex-primary-health interval=1s start-time=startup on-event=dnscomplex-primary-health policy=read,write,test
 EOF
     fi
     if [[ -n "$secondary_ip" ]]; then
@@ -6293,6 +7023,7 @@ def main():
     parser.add_argument("--cn-vip", default="")
     parser.add_argument("--keep-closed", action="store_true")
     parser.add_argument("--replacement-config")
+    parser.add_argument("--base-candidate")
     args = parser.parse_args()
     global COMMAND_DEADLINE_MS, CLEANUP_ATTEMPTED, CONFIG_PROOF_INVALID
     CLEANUP_ATTEMPTED = False
@@ -6313,6 +7044,14 @@ def main():
         elif args.command == "verify-owner":
             if not verify_owner(args.config, args.state):
                 return 1
+            if args.base_candidate:
+                state = _load_state(args.state)
+                current = _load_json(pathlib.Path(args.config).read_text(), "sing-box config")
+                candidate = _load_json(pathlib.Path(args.base_candidate).read_text(), "candidate")
+                _ensure_route_and_outbound(candidate, state["address"])
+                if (candidate != current or not _loaded_config_matches(args.config, state)
+                        or not _config_gate_is_open()):
+                    return 1
         elif args.command == "state-owned":
             return 0 if _load_state(args.state) is not None else 1
         else:
@@ -9741,6 +10480,10 @@ profile_dataplane_probe_observe() {
     warn "$profile dataplane success evidence could not be committed"
     return 1
   fi
+  if [[ "$staged" == defer ]]; then
+    profile_egress_gate_verify_closed "$profile"
+    return
+  fi
   if ((count >= 2)) && [[ "$was_open" != 1 ]]; then
     profile_egress_gate_open "$profile" || {
       profile_egress_gate_clear "$profile" || warn "$profile dataplane gate could not be closed after open failure"
@@ -9822,7 +10565,9 @@ ipsec_ready_cmd() {
         return 1
       }
       remaining=$REPLY
-      if ! run_swanctl_bounded "$remaining" --initiate --child "$profile"; then
+      # The loaded start action can install the child before our initiation.
+      if ! run_swanctl_bounded "$remaining" --initiate --child "$profile" &&
+         ! ipsec_child_ready "$profile"; then
         warn "$profile IPsec child could not be initiated"
         return 1
       fi
@@ -9834,6 +10579,10 @@ ipsec_ready_cmd() {
       fi
       sleep 1
     done
+    ipsec_deadline_remaining "$deadline" || {
+      warn "$profile IPsec readiness deadline expired before acceptance"
+      return 1
+    }
     log "$profile IPsec child is established with a virtual IPv4"
   done
 }
@@ -10805,19 +11554,72 @@ ensure_policy_route_profile() {
   sync_ipsec_probe_policy_rule "$profile" "$vip"
 }
 
-routes_cmd() {
+# Startup and restore keep both selected IPsec gates closed until the same
+# reconciliation has two verified observations for each current CHILD_SA.
+ipsec_startup_publish() {
+  local profile sas vip identity count current set4 set6 rules=""
+  local -a selected=()
+  for profile in ai cn; do
+    profile_uses_ipsec "$profile" && selected+=("$profile")
+  done
+  if (("${#selected[@]}" > 0)); then
+    sas=$(watchdog_capture 5 swanctl --list-sas 2>/dev/null) || return 1
+    for profile in "${selected[@]}"; do
+      ipsec_profile_sa_ready "$profile" "$sas" || return 1
+      IFS=' ' read -r vip identity count <"$(profile_dataplane_success_path "$profile")" || return 1
+      [[ "$count" == 2 && "$vip" == "$IPSEC_STATE_READY_VIP" ]] || return 1
+      current=$(ipsec_profile_dataplane_identity "$profile" "$vip" "$sas") || return 1
+      [[ -n "$current" && "$current" == "$identity" ]] || return 1
+      profile_egress_gate_verify_closed "$profile" || return 1
+      IFS=' ' read -r set4 set6 < <(profile_egress_gate_set "$profile") || return 1
+      rules+="add element inet dnscomplex $set4 { 0.0.0.0/0 }"$'\n'
+    done
+    # A single nftables transaction prevents a partially opened pair.
+    watchdog_capture 3 nft -f - <<<"${rules%$'\n'}" || return 1
+    for profile in "${selected[@]}"; do
+      profile_egress_gate_is_open "$profile" || return 1
+    done
+  fi
+  rm -f -- "$RUN_DIR/ipsec-startup.pending"
+}
+
+ipsec_startup_complete() {
+  if repair_policy_routes_if_needed defer &&
+     repair_policy_routes_if_needed defer &&
+     ipsec_startup_publish; then
+    return 0
+  fi
+  clear_selected_ipsec_egress_gates || warn "could not close all startup IPsec gates"
+  warn "selected IPsec egress is waiting for two verified dataplane probes"
+  return 1
+}
+
+routes_cmd() (
   need_root
-  local action=${1:-} profile mode
+  local action=${1:-} profile
+  case "$action" in
+    up|down) ;;
+    *) die "usage: dnscomplex routes up|down" ;;
+  esac
+  mkdir -p "$RUN_DIR" || return 1
+  exec 7>"$RUN_DIR/ipsec-route-reconcile.lock"
+  flock -w 40 7 || return 1
   case "$action" in
     up)
-      profile_egress_gate_clear ai
-      profile_egress_gate_clear cn
+      : >"$RUN_DIR/ipsec-startup.pending" || return 1
+      profile_egress_gate_clear ai || return 1
+      profile_egress_gate_clear cn || return 1
+      for profile in ai cn; do
+        profile_dataplane_clear_evidence "$profile" || return 1
+      done
       ensure_policy_route_profile ai || return 1
       ensure_policy_route_profile cn || return 1
       sync_ipsec_nat || return 1
       sync_singbox_ipsec_bind_addresses || return 1
-      repair_policy_routes_if_needed || return 1
+      watchdog_budget_start || return 1
+      # Default transparent egress is independent of the IPsec profile gates.
       lan_alias_reconcile_cmd || return 1
+      ipsec_startup_complete || return 1
       ;;
     down)
       lan_alias_close_cmd || return 1
@@ -10832,11 +11634,8 @@ routes_cmd() {
       delete_nft_rules_by_comment postrouting dnscomplex-ai-snat
       delete_nft_rules_by_comment postrouting dnscomplex-cn-snat
       ;;
-    *)
-      die "usage: dnscomplex routes up|down"
-      ;;
   esac
-}
+)
 
 fix_cmd() {
   need_root
@@ -12428,7 +13227,7 @@ repair_policy_routes_if_needed() {
   fi
   local profile mode mark table priority device vip sas fresh_sas failed=0 alias_state_rc
   local probe_rc local_probe_failed=0
-  local has_ipsec=0
+  local has_ipsec=0 probe_mode=${1:-}
   local route_matches nat_matches alias_nat_matches bind_matches probe_vip_matches drift
   if ! ip rule show >/dev/null 2>&1; then
     warn "policy routes could not be inspected"
@@ -12681,8 +13480,8 @@ repair_policy_routes_if_needed() {
       failed=1
       continue
     fi
-    if profile_dataplane_probe_observe "$profile" "$vip" "$fresh_sas"; then
-      if ipsec_dynamic_bind "$profile" &&
+    if profile_dataplane_probe_observe "$profile" "$vip" "$fresh_sas" "$probe_mode"; then
+      if [[ "$probe_mode" != defer ]] && ipsec_dynamic_bind "$profile" &&
          ! ipsec_dynamic_reconcile_overlap "$profile" "$vip" "$fresh_sas"; then
         warn "$profile IPsec VIP rotation state could not be verified"
         failed=1
@@ -12717,6 +13516,17 @@ restart_watchdog_unit_if_inactive() {
   fi
 }
 
+watchdog_reconcile_ipsec() (
+  exec 7>"$RUN_DIR/ipsec-route-reconcile.lock"
+  flock -n -E 75 7 || return $?
+  repair_ipsec_children_if_needed || return 1
+  if [[ -e "$RUN_DIR/ipsec-startup.pending" ]]; then
+    ipsec_startup_complete
+  else
+    repair_policy_routes_if_needed
+  fi
+)
+
 watchdog_locked_body() {
   local unit now last first_round second_round route_rc
   for unit in nftables smartdns AdGuardHome sing-box; do
@@ -12725,16 +13535,18 @@ watchdog_locked_body() {
   if [[ "${XRAY_ENABLED:-1}" == "1" ]]; then
     restart_watchdog_unit_if_inactive xray-dnscomplex || return 1
   fi
-  repair_ipsec_children_if_needed || return 1
-  if repair_policy_routes_if_needed; then
+  if watchdog_reconcile_ipsec; then
     :
   else
     route_rc=$?
-    if [[ "$route_rc" == 2 ]]; then
-      WATCHDOG_PROFILE_PROBE_FAILED=1
-    else
-      return 1
-    fi
+    case "$route_rc" in
+      2) WATCHDOG_PROFILE_PROBE_FAILED=1 ;;
+      75)
+        warn "policy route startup is already running; coalescing watchdog"
+        return 0
+        ;;
+      *) return 1 ;;
+    esac
   fi
   lan_alias_reconcile_cmd || return 1
 
@@ -14454,6 +15266,7 @@ etc/dhcpcd.conf
 etc/nsswitch.conf
 etc/resolv.conf
 usr/local/lib/dnscomplex-routeros/client.py
+usr/local/lib/dnscomplex-routeros/dns-relay.py
 usr/local/libexec/dnscomplex-lan-alias
 usr/local/libexec/dnscomplex-singbox-start-proof
 etc/systemd/network/10-dnscomplex-vlans.netdev
@@ -14512,6 +15325,7 @@ EOF
 
 optional_backup_paths() {
   cat <<'EOF'
+usr/local/lib/dnscomplex-routeros/dns-relay.py
 usr/local/libexec/dnscomplex-singbox-start-proof
 usr/local/libexec/dnscomplex-operation
 usr/local/libexec/dnscomplex-restore-recover
@@ -14827,9 +15641,25 @@ restore_service_state() {
     enabled=$(awk -F '\t' -v target="$unit" '$1 == target { print $2; exit }' "$state_file")
     active=$(awk -F '\t' -v target="$unit" '$1 == target { print $3; exit }' "$state_file")
     [[ -n "$enabled" && -n "$active" ]] || continue
+    if (( ${keep_live_dataplane:-0} )) && live_dataplane_unit "$unit"; then continue; fi
     case "$active" in
       active|activating|reloading)
-        systemctl restart "$unit" || failed=1
+        case "$unit" in
+          nftables.service)
+            if ((${dns_handoff_active:-0})); then
+              reload_installer_firewall || failed=1
+            else
+              systemctl restart "$unit" || failed=1
+            fi
+            ;;
+          # Quiescing stopped these units. Dependencies may already be
+          # starting them again, so join that work instead of interrupting it.
+          dnscomplex-ipsec-ready.service|dnscomplex-routing.service)
+            # An older manager can race the strongSwan start action.
+            systemctl start "$unit" || systemctl start "$unit" || failed=1
+            ;;
+          *) systemctl restart "$unit" || failed=1 ;;
+        esac
         ;;
       inactive|failed|deactivating|maintenance|unknown)
         systemctl stop "$unit" || failed=1
@@ -14895,15 +15725,79 @@ verify_restore_recovery_helper() {
 }
 
 run_restore_recovery() {
-  local transaction=$1 helper state_dir
+  local transaction=$1 helper state_dir handoff_rules=""
   helper=$(restore_recovery_helper)
+  if ((${dns_handoff_active:-0})); then
+    handoff_rules="$dns_handoff/handoff.nft"
+  fi
   state_dir=$(restore_state_directory)
   [[ -x "$helper" ]] || {
     warn "restore recovery helper is unavailable: $helper"
     return 1
   }
   DNSCOMPLEX_RESTORE_STATE_DIR="$state_dir" \
+    DNSCOMPLEX_RESTORE_HANDOFF_RULES="$handoff_rules" \
     "$helper" --transaction "$transaction"
+}
+
+restore_dns_handoff_start() {
+  local mode=$1 state=$2 helper
+  [[ "$mode" == standard && ( -z "$FS_ROOT" || "$FS_ROOT" == / ) ]] || return 0
+  # The archived state may intentionally leave DNS stopped.
+  awk -F '\t' '$1 == "AdGuardHome.service" && $3 ~ /^(active|activating|reloading)$/ {found=1} END {exit !found}' "$state" ||
+    return 0
+  systemctl is-active --quiet AdGuardHome || return 0
+  helper=$(fs_path /usr/local/lib/dnscomplex-config/dns-handoff.sh)
+  [[ -f "$helper" && ! -L "$helper" ]] || die "DNS handoff helper is missing"
+  source "$helper"
+  start_upgrade_dns_handoff
+}
+
+pause_restore_application_supervision() {
+  local transaction=$1 unit=dnscomplex-network-ready.service control fragment staged upheld
+  control=/run/systemd/system.control
+  fragment="/etc/systemd/system/$unit"
+  [[ "$(systemctl show "$unit" -p FragmentPath --value)" == "$fragment" &&
+     -f "$fragment" && ! -L "$fragment" ]] || return 1
+  mkdir -p -- "$control" || return 1
+  [[ ! -L "$control" && ! -e "$control/$unit" && ! -L "$control/$unit" ]] || return 1
+  staged=$(mktemp "$control/.restore-network-ready.XXXXXX") || return 1
+  if ! awk '
+    /^Upholds=/ {
+      sub(/^Upholds=/, "")
+      printf "Upholds="
+      for (i=1; i<=NF; i++) {
+        if ($i != "AdGuardHome.service" && $i != "dnscomplex-web.service") printf "%s ", $i
+      }
+      printf "\n"
+      next
+    }
+    { print }
+  ' "$fragment" >"$staged" ||
+     ! cp -- "$staged" "$transaction/paused-network-ready.service" ||
+     ! durable_sync_path "$transaction/paused-network-ready.service" ||
+     ! durable_sync_path "$transaction" ||
+     ! ln -T -- "$staged" "$control/$unit"; then
+    rm -f -- "$staged" "$transaction/paused-network-ready.service"
+    return 1
+  fi
+  rm -f -- "$staged" || return 1
+  systemctl daemon-reload || return 1
+  upheld=$(systemctl show "$unit" -p Upholds --value) || return 1
+  [[ "$(systemctl show "$unit" -p FragmentPath --value)" == "$control/$unit" &&
+     " $upheld " != *" AdGuardHome.service "* && " $upheld " != *" dnscomplex-web.service "* ]]
+}
+
+resume_restore_application_supervision() {
+  local transaction=$1 expected override
+  expected="$transaction/paused-network-ready.service"
+  override=/run/systemd/system.control/dnscomplex-network-ready.service
+  [[ -f "$expected" && ! -L "$expected" ]] || return 0
+  if [[ -e "$override" || -L "$override" ]]; then
+    [[ ! -L "$override" ]] && cmp -s -- "$expected" "$override" || return 1
+    rm -f -- "$override" || return 1
+  fi
+  systemctl daemon-reload
 }
 
 quiesce_restore_services() {
@@ -14911,6 +15805,7 @@ quiesce_restore_services() {
   service_state_supported || return 0
   while IFS= read -r unit; do
     [[ -n "$unit" ]] || continue
+    if (( ${keep_live_dataplane:-0} )) && live_dataplane_unit "$unit"; then continue; fi
     state=$(systemctl is-active "$unit" 2>/dev/null || true)
     case "$state" in
       active|activating|reloading|deactivating)
@@ -14932,18 +15827,38 @@ restore_v2_backup() (
   local stage=$1 mode=${2:-standard}
   local rel status journal_status extra src dst parent base slot had_old
   local state_dir transaction="" entries manifest
+  local keep_live_dataplane=0
+  # The EXIT trap needs the handoff state after function locals unwind.
+  dns_handoff=""
+  dns_handoff_active=0
+  dns_handoff_pids=()
   DNSCOMPLEX_ACTIVE_RESTORE_TRANSACTION=""
   manifest="$stage/.dnscomplex-backup/manifest.tsv"
 
   restore_transaction_exit() {
-    local rc=$? recovery_rc=0
+    local rc=$? recovery_rc=0 dns_rc=0
     local active_transaction=${DNSCOMPLEX_ACTIVE_RESTORE_TRANSACTION:-}
     trap - EXIT HUP INT TERM
     if [[ -n "$active_transaction" && -d "$active_transaction" ]]; then
-      run_restore_recovery "$active_transaction" || recovery_rc=$?
+      resume_restore_application_supervision "$active_transaction" || recovery_rc=$?
+      if ((recovery_rc == 0)); then
+        run_restore_recovery "$active_transaction" || recovery_rc=$?
+      fi
+    fi
+    if [[ -n "$dns_handoff" ]]; then
+      if ((dns_handoff_active && recovery_rc == 0)); then
+        finish_upgrade_dns_handoff || dns_rc=$?
+      fi
+      if [[ -n "$dns_handoff" ]]; then
+        cleanup_upgrade_dns_handoff || dns_rc=$?
+      fi
     fi
     if [[ "$recovery_rc" != "0" ]]; then
       warn "restore rollback is incomplete; recovery journal retained at $active_transaction"
+      exit 1
+    fi
+    if ((dns_rc)); then
+      warn "could not finish DNS handoff after restore failure"
       exit 1
     fi
     exit "$rc"
@@ -14967,6 +15882,15 @@ restore_v2_backup() (
   chmod 0600 "$transaction/pre-service-state.tsv"
   durable_sync_path "$transaction"
 
+  restore_dns_handoff_start "$mode" "$stage/.dnscomplex-backup/service-state.tsv"
+  if [[ "$mode" == standard && -z "$FS_ROOT" && "$DEPLOY_MODE" == routeros-policy ]] &&
+     declare -F live_dataplane_archive_matches >/dev/null &&
+     live_dataplane_archive_matches "$stage" "$stage/.dnscomplex-backup/service-state.tsv"; then
+    pause_restore_application_supervision "$transaction" ||
+      die "could not pause application supervision for a live restore"
+    keep_live_dataplane=1
+    log "restoring without interrupting the matching live traffic configuration"
+  fi
   : >"$transaction/services-quiescing"
   chmod 0600 "$transaction/services-quiescing"
   durable_sync_path "$transaction"
@@ -15040,6 +15964,8 @@ restore_v2_backup() (
       die "legacy backup reconciliation failed"
   fi
   restore_service_state "$stage/.dnscomplex-backup/service-state.tsv"
+  if ((keep_live_dataplane)); then resume_restore_application_supervision "$transaction"; fi
+  if ((dns_handoff_active)); then finish_upgrade_dns_handoff; fi
   : >"$transaction/committed"
   chmod 0600 "$transaction/committed"
   durable_sync_path "$transaction"
@@ -15190,7 +16116,7 @@ update_software_impl() {
   need_root
   local before component_rc rollback_rc
   UPDATED_SERVICES=()
-  before=$(mktemp -d)
+  before=$(mktemp -d "${TMPDIR:-/var/tmp}/dnscomplex-software-backup.XXXXXX")
   update_software_stage "backup current config and release binaries"
   if ! backup_cmd "$before/dnscomplex-pre-update.tar.gz"; then
     rm -rf "$before"
@@ -15449,8 +16375,8 @@ backup_cmd() {
     trap cleanup_backup_stage EXIT
     trap 'exit 1' HUP INT TERM
 
-    stage=$(mktemp -d)
-    verify=$(mktemp -d)
+    stage=$(mktemp -d "${TMPDIR:-/var/tmp}/dnscomplex-backup.XXXXXX")
+    verify=$(mktemp -d "${TMPDIR:-/var/tmp}/dnscomplex-backup-verify.XXXXXX")
     temp_output=$(mktemp "$output_dir/.${output_base}.XXXXXX")
 
     mkdir -p "$stage/.dnscomplex-backup"
@@ -15527,7 +16453,7 @@ restore_cmd() {
       [[ -z "${workspace:-}" ]] || rm -rf -- "$workspace"
     }
     trap cleanup_restore_stage EXIT
-    workspace=$(mktemp -d)
+    workspace=$(mktemp -d "${TMPDIR:-/var/tmp}/dnscomplex-restore.XXXXXX")
     stage="$workspace/content"
     archive_copy="$workspace/input.tar.gz"
     mkdir -p "$stage"
@@ -15721,7 +16647,7 @@ state_transaction_verify_backup_cmd() (
   local archive=$1 stage=""
   trap '[[ -z "$stage" ]] || rm -rf -- "$stage"' EXIT
   validate_backup_archive "$archive"
-  stage=$(mktemp -d)
+  stage=$(mktemp -d "${TMPDIR:-/var/tmp}/dnscomplex-transaction-verify.XXXXXX")
   tar -xzf "$archive" -C "$stage"
   validate_backup_manifest "$stage"
   # Ensure recovery can at least stage the uncompressed data before mutation.
@@ -15762,7 +16688,7 @@ operation_journal_cmd() (
   local operation=$1 stage transaction manifest status rel extra dst parent slot
   local state_dir
   state_dir=$(fs_path /var/lib/dnscomplex-restore)
-  stage=$(mktemp -d)
+  stage=$(mktemp -d "${TMPDIR:-/var/tmp}/dnscomplex-transaction-journal.XXXXXX")
   trap 'rm -rf -- "$stage"' EXIT
   validate_backup_archive "$operation/backup.tar.gz"
   tar -xzf "$operation/backup.tar.gz" -C "$stage"
@@ -20916,7 +21842,7 @@ start_upgrade_dns_handoff() {
     return 0
   fi
 
-  local lan_if=$WAN_IFACE port index
+  local lan_if=$WAN_IFACE port index probe
   local -a live_ports
   [[ "$DEPLOY_MODE" == routeros-policy ]] || lan_if+=".$LAN_VLAN_ID"
   # AdGuard query logs can exceed the memory-backed /run filesystem.
@@ -20930,7 +21856,7 @@ start_upgrade_dns_handoff() {
   done
   stage_upgrade_adguard_data /opt/AdGuardHome/data "$dns_handoff/data"
 
-  python3 - "$dns_handoff" "$lan_if" "${live_ports[@]}" <<'PY'
+  python3 - "$dns_handoff" "$lan_if" "$DEPLOY_MODE" "${live_ports[@]}" <<'PY'
 import json
 import pathlib
 import re
@@ -20940,7 +21866,8 @@ import yaml
 
 directory = pathlib.Path(sys.argv[1])
 interface = json.dumps(sys.argv[2])
-ports = dict(zip(map(int, sys.argv[3:]), (26053, 26054, 26055)))
+routeros_policy = sys.argv[3] == "routeros-policy"
+ports = dict(zip(map(int, sys.argv[4:]), (26053, 26054, 26055)))
 config = json.loads(pathlib.Path("/etc/sing-box/config.json").read_text())
 config["inbounds"] = [
     dict(inbound, listen="127.0.0.1", listen_port=21053)
@@ -20974,10 +21901,14 @@ def remap(match):
 smartdns = re.sub(r"^(bind(?:-tcp)? 127[.]0[.]0[.]1:)([0-9]+)", remap, smartdns, flags=re.M)
 if seen != ports.keys():
     raise SystemExit("SmartDNS listener configuration does not match the DNS classifier")
-smartdns = re.sub(r"^(?:cache-persist|cache-file|cache-checkpoint-time|log-file|audit-file) .*\n",
-                  "", smartdns, flags=re.M)
+smartdns = re.sub(
+    r"^[ \t]*(?:cache-persist|cache-file|cache-checkpoint-time|log-file|audit-file|response-mode)[ \t]+[^\n]*(?:\n|$)",
+    "", smartdns, flags=re.M,
+)
+# The standby starts with an empty address cache. Return a valid upstream
+# answer promptly while SmartDNS continues measuring addresses for its cache.
 (directory / "smartdns.conf").write_text(
-    smartdns + f"\ncache-persist no\nlog-file {directory}/smartdns.log\n"
+    smartdns + f"\ncache-persist no\nresponse-mode fastest-response\nlog-file {directory}/smartdns.log\n"
 )
 adguard = yaml.safe_load(pathlib.Path("/etc/AdGuardHome/AdGuardHome.yaml").read_text())
 # Standby only serves during handoff. Keep filtering, disable historical writes.
@@ -21019,24 +21950,36 @@ rules.extend([
     "    type filter hook input priority 0; policy accept;",
     "    meta l4proto { tcp, udp } th dport 15353 ct original proto-dst != 53 drop",
     "  }",
-    "}",
 ])
+if routeros_policy:
+    # TUN traffic terminates locally. Protect public one-arm forwarding
+    # while the primary redirect is unavailable.
+    rules.extend([
+        "  chain safeguard_forward {",
+        "    type filter hook forward priority -10; policy accept;",
+        f"    iifname {interface} oifname {interface} meta l4proto {{ tcp, udp }} ip daddr != {{ 0.0.0.0/8, 10.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 }} counter drop",
+        f"    iifname {interface} oifname {interface} meta l4proto {{ tcp, udp }} ip6 daddr != {{ ::/128, ::1/128, fc00::/7, fe80::/10, ff00::/8 }} counter drop",
+        "  }",
+    ])
+rules.append("}")
 (directory / "handoff.nft").write_text("\n".join(rules) + "\n")
 PY
-  /usr/sbin/smartdns -f -c "$dns_handoff/smartdns.conf" -p "$dns_handoff/smartdns.pid" \
+  # Track the actual service processes and keep the transaction lock in the caller.
+  (exec /usr/sbin/smartdns -f -c "$dns_handoff/smartdns.conf" -p "$dns_handoff/smartdns.pid" 8>&-) \
     >"$dns_handoff/smartdns.console" 2>&1 &
   dns_handoff_pids+=("$!")
-  sing-box run -c "$dns_handoff/sing-box.json" >"$dns_handoff/sing-box.log" 2>&1 &
+  (exec sing-box run -c "$dns_handoff/sing-box.json" 8>&-) >"$dns_handoff/sing-box.log" 2>&1 &
   dns_handoff_pids+=("$!")
-  /opt/AdGuardHome/AdGuardHome --web-addr 127.0.0.1:13000 \
-    -c "$dns_handoff/AdGuardHome.yaml" -w "$dns_handoff" >"$dns_handoff/adguard.log" 2>&1 &
+  (exec /opt/AdGuardHome/AdGuardHome --web-addr 127.0.0.1:13000 \
+    -c "$dns_handoff/AdGuardHome.yaml" -w "$dns_handoff" 8>&-) >"$dns_handoff/adguard.log" 2>&1 &
   dns_handoff_pids+=("$!")
 
-  for port in 26053 26054 26055; do
-    wait_upgrade_dns "$port" +notcp || die "backup SmartDNS group on $port is not ready"
+  # A positive answer on a profile listener populates its live nftables set.
+  for probe in 26053:example.com 26054:openai.com 26055:youku.com; do
+    port=${probe%%:*}
+    wait_upgrade_dns "$port" +notcp "${probe#*:}" || die "backup SmartDNS group on $port is not ready"
   done
-  wait_upgrade_dns 15353 +notcp && wait_upgrade_dns 15353 +tcp ||
-    die "backup AdGuard Home is not ready"
+  wait_handoff_adguard_dns 15353 || die "backup AdGuard Home is not ready"
   nft -f "$dns_handoff/handoff.nft"
   dns_handoff_active=1
   for port in "${live_ports[@]}"; do
@@ -21045,11 +21988,29 @@ PY
   log "upgrade DNS handoff active"
 }
 
+upgrade_dns_answer_ready() {
+  dig @127.0.0.1 -p "$1" "${3:-example.com}" A "$2" +short +time=1 +tries=1 |
+    grep -E '^[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+$' >/dev/null
+}
+
 wait_upgrade_dns() {
-  local port=$1 proto=$2 attempt
+  local port=$1 proto=$2 domain=$3 attempt
   for ((attempt=0; attempt<12; attempt++)); do
-    if dig @127.0.0.1 -p "$port" example.com A "$proto" +short +time=1 +tries=1 |
-       grep -E '^[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+$' >/dev/null; then return 0; fi
+    if upgrade_dns_answer_ready "$port" "$proto" "$domain"; then return 0; fi
+    sleep .1
+  done
+  return 1
+}
+
+wait_handoff_adguard_dns() {
+  local port=$1 deadline=$((SECONDS + 30))
+  # AdGuard Home may still be opening its listeners. Use a single
+  # deadline for both transports before changing the traffic path.
+  while ((SECONDS < deadline)); do
+    if upgrade_dns_answer_ready "$port" +notcp && ((SECONDS < deadline)) &&
+       upgrade_dns_answer_ready "$port" +tcp && ((SECONDS < deadline)); then
+      return 0
+    fi
     sleep .1
   done
   return 1
@@ -21061,6 +22022,68 @@ clear_upgrade_dns_udp() {
   conntrack -D -f "$family" -p udp --orig-port-dst "$original" --reply-port-src "$reply" "$@"     >/dev/null || rc=$?
   [[ "$rc" == 0 || "$rc" == 1 ]]
 }
+
+live_dataplane_unit() {
+  case "$1" in
+    systemd-networkd.service|nftables.service|sing-box.service|xray-dnscomplex.service|    strongswan-swanctl.service|strongswan-starter.service|strongswan.service|ipsec.service|    dnscomplex-network-ready.service|dnscomplex-ipsec-ifaces.service|    dnscomplex-ipsec-ready.service|dnscomplex-routing.service) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+live_dataplane_ready() {
+  local unit
+  for unit in nftables sing-box xray-dnscomplex dnscomplex-network-ready     dnscomplex-ipsec-ifaces dnscomplex-ipsec-ready dnscomplex-routing; do
+    systemctl is-active --quiet "$unit" || return 1
+  done
+  ip link show dev dnscomplex0 >/dev/null 2>&1 &&
+    nft list table inet sing-box >/dev/null 2>&1
+}
+
+live_dataplane_archive_matches() {
+  local stage=$1 state=$2 path unit enabled active
+  live_dataplane_ready || return 1
+  for path in etc/dnscomplex etc/swanctl etc/sing-box etc/nftables.conf     etc/nftables.d/dnscomplex.nft etc/strongswan.d/{swanctl.conf,charon/{resolve,agent,tpm,dhcp}.conf}     etc/systemd/system/{dnscomplex-network-ready.service,dnscomplex-ipsec-ifaces.service,dnscomplex-ipsec-ready.service,dnscomplex-routing.service,sing-box.service.d/dnscomplex.conf,xray-dnscomplex.service}     usr/bin/sing-box usr/local/bin/xray usr/local/etc/xray usr/local/share/xray; do
+    if [[ -e "/$path" || -L "/$path" || -e "$stage/$path" || -L "$stage/$path" ]]; then
+      diff -qr --no-dereference -- "/$path" "$stage/$path" >/dev/null 2>&1 || return 1
+    fi
+  done
+  while IFS=$'\t' read -r unit enabled active; do
+    live_dataplane_unit "$unit" || continue
+    [[ "$(systemctl is-active "$unit" 2>/dev/null || true)" == "$active" ]] || return 1
+  done <"$state"
+}
+
+installer_live_dataplane_matches() (
+  local stage
+  [[ "$DRY_RUN" == 0 && "$DEPLOY_MODE" == routeros-policy ]] || return 1
+  live_dataplane_ready || return 1
+  stage=$(mktemp -d /var/tmp/dnscomplex-live-render.XXXXXX) || return 1
+  trap 'rm -rf -- "$stage"' EXIT
+  DNSCOMPLEX_ROOT=$stage
+  render_lan_alias_runtime && render_singbox && render_swanctl && save_runtime_config || return 1
+  cmp -s <(sed -n '/^[A-Z_][A-Z_0-9]*=/p' /etc/dnscomplex/config.env | sort) \
+    <(sed -n '/^[A-Z_][A-Z_0-9]*=/p' "$stage/etc/dnscomplex/config.env" | sort) || return 1
+  cmp -s /etc/swanctl/swanctl.conf "$stage/etc/swanctl/swanctl.conf" || return 1
+  if [[ -e /var/lib/dnscomplex/lan-alias.json ]]; then
+    python3 "$stage/usr/local/libexec/dnscomplex-lan-alias" verify-owner \
+      --base-candidate "$stage/etc/sing-box/config.json" || return 1
+    mkdir -p "$stage/var/lib/dnscomplex" || return 1
+    cp -p /var/lib/dnscomplex/lan-alias.json "$stage/var/lib/dnscomplex/" || return 1
+  else
+    cmp -s /etc/sing-box/config.json "$stage/etc/sing-box/config.json" || return 1
+  fi
+  # A first boot acquires the alias in the live rules after writing the base
+  # file. A later full render can write the equivalent owned form to disk.
+  local ownership_render
+  for ownership_render in 1 0; do
+    (DRY_RUN=$ownership_render; render_nftables) || return 1
+    if cmp -s /etc/nftables.conf "$stage/etc/nftables.conf" &&
+       cmp -s /etc/nftables.d/dnscomplex.nft "$stage/etc/nftables.d/dnscomplex.nft"; then
+      return 0
+    fi
+  done
+  return 1
+)
 
 reload_installer_firewall() {
   if ((dns_handoff_active)); then
@@ -21089,7 +22112,10 @@ finish_upgrade_dns_handoff() {
 flush chain inet dnscomplex_dns_upgrade udp_output_zone
 flush chain inet dnscomplex_dns_upgrade output
 NFT
-  wait_upgrade_dns 53 +notcp && wait_upgrade_dns 53 +tcp || die "primary DNS did not recover"
+  if ! wait_handoff_adguard_dns 53; then
+    warn "primary DNS did not recover"
+    return 1
+  fi
   # New UDP datagrams use the primary zone, including from reused source
   # ports. Standby replies keep their zone until outstanding requests drain.
   log "DNS handoff: draining standby at $(date +%s.%N)"
@@ -21097,8 +22123,8 @@ NFT
 flush chain inet dnscomplex_dns_upgrade udp_ingress_zone
 flush chain inet dnscomplex_dns_upgrade ingress
 NFT
-  wait_upgrade_dns_drain 15353
-  cleanup_upgrade_dns_handoff
+  wait_upgrade_dns_drain 15353 || return 1
+  cleanup_upgrade_dns_handoff || return 1
   log "DNS handoff: primary restored at $(date +%s.%N)"
 }
 
@@ -21137,6 +22163,12 @@ enable_services() {
     systemctl enable --now nftables
   else
     systemctl enable --now systemd-networkd nftables dnsmasq radvd
+  fi
+  if (( ${keep_live_dataplane:-0} )); then
+    systemctl restart smartdns AdGuardHome
+    systemctl enable --now dnscomplex-web dnscomplex-metrics
+    systemctl restart dnscomplex-web dnscomplex-metrics
+    return
   fi
   reload_installer_firewall
   systemctl enable --now dnscomplex-network-ready
@@ -21195,6 +22227,9 @@ validate_rendered_install() {
     /usr/local/lib/dnscomplex-web/app.py
     /usr/local/lib/dnscomplex-xray/render.py
   )
+  if [[ "$DEPLOY_MODE" == routeros-policy ]]; then
+    python_files+=(/usr/local/lib/dnscomplex-routeros/dns-relay.py)
+  fi
   local -a unit_files=(
     /etc/systemd/system/dnscomplex-operation@.service
     /etc/systemd/system/dnscomplex-operation-recovery@.service
@@ -21305,16 +22340,19 @@ render_all() {
   render_ipsec_ca_store
   render_xray_support
   render_lan_alias_runtime
-  render_singbox
-  render_nftables
+  if (( ! ${keep_live_dataplane:-0} )); then
+    render_singbox
+    render_nftables
+  fi
   render_restore_recovery
   render_operation_lifecycle
   render_logging_policy
   render_ipsec_services
   render_routeros
   render_management_script
-  declare -f stage_upgrade_adguard_data start_upgrade_dns_handoff wait_upgrade_dns clear_upgrade_dns_udp \
-    wait_upgrade_dns_drain finish_upgrade_dns_handoff cleanup_upgrade_dns_handoff |
+  declare -f stage_upgrade_adguard_data start_upgrade_dns_handoff upgrade_dns_answer_ready wait_upgrade_dns \
+    wait_handoff_adguard_dns clear_upgrade_dns_udp wait_upgrade_dns_drain finish_upgrade_dns_handoff cleanup_upgrade_dns_handoff reload_installer_firewall \
+    live_dataplane_unit live_dataplane_ready live_dataplane_archive_matches |
     write_file /usr/local/lib/dnscomplex-config/dns-handoff.sh
   render_xui_sniffing_repair
   render_egress_probe
@@ -21326,6 +22364,10 @@ render_all() {
 }
 
 main() {
+  case "${1:-}" in
+    --routeros-dns-relay-source) routeros_dns_relay_source; return ;;
+    --routeros-dns-relay) shift; run_routeros_dns_relay "$@"; return ;;
+  esac
   parse_args "$@"
   load_config
   collect_interactive_config
@@ -21334,7 +22376,13 @@ main() {
   require_root
   acquire_installer_maintenance_lock
   validate_adguard_bootstrap_password
-  close_existing_lan_alias_before_render
+  keep_live_dataplane=0
+  if installer_live_dataplane_matches; then
+    keep_live_dataplane=1
+    log "keeping the verified live traffic configuration"
+  else
+    close_existing_lan_alias_before_render
+  fi
   trap '[[ -z "$dns_handoff" ]] || cleanup_upgrade_dns_handoff' EXIT
   start_upgrade_dns_handoff
   install_packages
@@ -21346,8 +22394,9 @@ main() {
     validate_rendered_install
     release_installer_maintenance_lock
     enable_services
-    DNSCOMPLEX_TIMER_MODE=1 dnscomplex update-geosite
+    # The live geosite transaction can start its own standby DNS listeners.
     finish_upgrade_dns_handoff
+    DNSCOMPLEX_TIMER_MODE=1 dnscomplex update-geosite
     start_installer_timers
     dnscomplex watchdog || warn "runtime remains degraded after installation; health timer will continue bounded recovery"
     DNSCOMPLEX_TIMER_MODE=1 dnscomplex refresh-nftsets

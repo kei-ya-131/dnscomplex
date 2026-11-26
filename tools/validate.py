@@ -27,7 +27,7 @@ CORE = (
     'web_mutation_consistency', 'profile_mutation_safety', 'state_transaction_safety',
     'domain_split_contract', 'egress_probe', 'xray_transport_profile',
     'watchdog_profile_isolation', 'profile_dataplane_probe', 'geosite_live_publication', 'redaction_crypto',
-    'quic_health_policy', 'routeros_client_failover', 'validation_runner', 'vm_acceptance', 'trace_domain_diagnostics',
+    'quic_health_policy', 'routeros_client_failover', 'dns_failover_relay', 'routeros_dns_relay_integration', 'validation_runner', 'vm_acceptance', 'trace_domain_diagnostics',
 )
 SERVICES = (
     ('apple_ai_domain_sources', ['--native-srs']),

@@ -66,6 +66,12 @@ class Watchdog:
         self.proxy = proxy
         self.initial_pid = proxy.pid
         self.certificate = certificate
+        # Keep every manager entry point on the same isolated dual-IPsec setup.
+        # The fixture does not start an Xray service.
+        config_env = root / 'etc/dnscomplex/config.env'
+        contents, count = re.subn(r"(?m)^XRAY_ENABLED='[01]'$", "XRAY_ENABLED='0'", config_env.read_text())
+        assert count == 1, "expected an installer-rendered XRAY_ENABLED setting"
+        config_env.write_text(contents)
         self.restarts = []
         self.private_bin = fixture.directory / 'bin'
         self.private_bin.mkdir()

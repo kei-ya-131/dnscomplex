@@ -10,7 +10,7 @@
 - Supports AI/CN egress switching between `ipsec` and `xray`; Xray URI import supports `vless://`, `vmess://`, `trojan://`, and `ss://`.
 - Keeps `SmartDNS` as the single DNS cache authority while `AdGuard Home` handles ad filtering, query logging, and statistics.
 - Exposes a management web UI for service state, traffic, AI/CN domains/geosite/SRS, SOCKS, IPsec, Xray egress, installation wizard, release/update channels, support bundles, and Prometheus-style metrics.
-- Generates RouterOS 7 policy-routing and Netwatch templates for fail-open deployment.
+- Generates RouterOS 7 policy-routing templates. The single-node template uses Scheduler for VM reachability, with an optional per-client probe for DNS and forwarding failures.
 
 ## Current Scope
 
@@ -135,7 +135,7 @@ matches one client's source IP and MAC. The rule's routing table must send the
 selected traffic through the dnscomplex VM. Keep this client out of the shared
 `dnscomplex-clients` group and other DNS interception rules. RouterOS must be
 reachable from the client and able to answer the client's UDP and TCP DNS when
-the VM path fails. The profile supports one client per router. Keep the client probe running while the profile is installed. Confirm the probe destination stays routed via RouterOS. If an ICMP redirect changes that route, correct the redirect behavior before enabling the profile.
+the VM path fails. Keep the client probe running while the profile is installed. Confirm the probe destination stays routed via RouterOS. If an ICMP redirect changes that route, correct the redirect behavior before enabling the profile.
 
 Generate the RouterOS files on the VM. Replace the addresses and rule/table
 names with the actual client and routing policy. Choose an IPv4 HTTPS
@@ -166,8 +166,35 @@ failed probe, stopped agent or sample older than six seconds causes fallback
 at the next poll. The probes continue to use the VM while in fallback, and two
 successful rounds are required before the client reports recovery.
 
-Import the matching `remove.rsc` to stop the Scheduler, remove the profile and
-restore the original enabled client policy, then stop the probe on the client.
+For a shared RouterOS gateway, render separately for each client with
+`--group-member` and its own dedicated IP-and-MAC routing rule. Use a fixed
+DHCP reservation and run the probe on each enrolled client. Each Scheduler
+changes only its own route and DNS rules. Exclude enrolled clients from the
+shared `dnscomplex-clients` address list so its VM-only rules cannot take over
+when a client's own path fails. Set `--report-port` to the same TCP port on
+the renderer and probe. Run the generated `return-route.sh install` as root on
+the VM before importing `install.rsc` on RouterOS. Use `--vm-interface` if the
+RouterOS-facing interface differs from `ens18`. The script owns one /32 via
+RouterOS and rejects an existing route for that address. This preserves the
+client IP and sends the return TCP handshake through RouterOS connection
+tracking. Run the installation-specific `REMOVE_COMMAND` printed by the RouterOS
+import before running `return-route.sh remove`.
+
+For a timed trial, render fresh files with `--trial-seconds 180`. Both
+devices arm their own expiry when installed. To retain a verified deployment,
+run the printed `COMMIT_COMMAND` and `return-route.sh commit` before the timers expire.
+If either step fails, remove both sides and regenerate the trial files.
+
+Each import of `install.rsc` receives a new installation serial, including reuse
+of the same file. Save its printed `REMOVE_COMMAND` and, for a trial,
+`COMMIT_COMMAND`. The generated `remove.rsc` and `commit.rsc` target the first
+import serial only. After a reimport, use the newly printed commands. Run the
+current removal command to stop the Scheduler and restore the original enabled
+client policy, then stop the probe on the client.
+
+Keep the `dc-import-*` ledger scripts after removing a profile. They preserve
+used serials across subsequent imports and prevent old artifacts from acquiring
+ownership again. Deleting a ledger resets that protection for its saved file.
 For a bounded test, `render --test-ports 46900-46905` restricts normal DNS
 interception to those source ports, and `probe --lifetime 170` stops the agent
 automatically. A test can route just the HTTPS probe destination via RouterOS
@@ -176,7 +203,7 @@ gateway and system DNS unchanged.
 
 ### GitHub-managed components
 
-Clean installs use checksum-verified Debian amd64/arm64 assets for sing-box 1.14.0, SmartDNS Release48.4, AdGuard Home v0.107.79 and Xray v26.3.27. The installer rejects an unsupported architecture or a checksum mismatch before installing the affected asset. These versions match the amd64 runtime observed on the test VM. Clean-install acceptance for this exact combination is pending.
+Clean installs use checksum-verified Debian amd64/arm64 assets for sing-box 1.14.0, SmartDNS Release48.4, AdGuard Home v0.107.79 and Xray v26.3.27. The installer rejects an unsupported architecture or a checksum mismatch before installing the affected asset. The locked combination has passed Debian 13 amd64 clean installation, upgrade from v0.3.1, rollback and service-binary tests. The arm64 assets are pinned. Runtime acceptance for arm64 remains pending.
 
 `update-software` updates `sing-box`, `SmartDNS`, `AdGuard Home`, and `Xray-core`. Run it as root only after reviewing the selected upstream releases:
 

@@ -28,8 +28,10 @@ class WatchdogProfileIsolationTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         return json.loads(result.stdout.splitlines()[-1])
 
-    def watchdog(self, route_rc="2", later_fail="0", budget_fail="0"):
+    def watchdog(self, route_rc="2", later_fail="0", budget_fail="0", lock_rc="0"):
         return self.run_shell(r'''
+RUN_DIR=$TEST_ROOT
+flock() { return "$LOCK_RC"; }
 watchdog_budget_start() {
   WATCHDOG_PROFILE_PROBE_FAILED=0
   [[ "$BUDGET_FAIL" == 0 ]]
@@ -43,10 +45,13 @@ watchdog_fail_closed() { : >"$TEST_ROOT/global-close"; }
 if watchdog_locked_cmd; then rc=0; else rc=$?; fi
 if [[ -e "$TEST_ROOT/global-close" ]]; then closed=true; else closed=false; fi
 printf '{"rc":%s,"global_closed":%s}\n' "$rc" "$closed"
-''', ROUTE_RC=route_rc, LATER_FAIL=later_fail, BUDGET_FAIL=budget_fail)
+''', ROUTE_RC=route_rc, LATER_FAIL=later_fail, BUDGET_FAIL=budget_fail, LOCK_RC=lock_rc)
 
     def test_local_probe_failure_does_not_close_both_profiles(self):
         self.assertEqual(self.watchdog(), {"rc": 1, "global_closed": False})
+
+    def test_watchdog_coalesces_with_route_startup(self):
+        self.assertEqual(self.watchdog(lock_rc="75"), {"rc": 0, "global_closed": False})
 
     def test_fatal_route_failure_still_closes_all(self):
         self.assertEqual(self.watchdog(route_rc="1"), {"rc": 1, "global_closed": True})
