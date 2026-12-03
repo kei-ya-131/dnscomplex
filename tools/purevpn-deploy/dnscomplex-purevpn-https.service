@@ -1,0 +1,27 @@
+[Unit]
+Description=Private HTTPS entry for dnscomplex PureVPN login
+Requires=dnscomplex-purevpn.service
+After=dnscomplex-purevpn.service
+
+[Service]
+Type=notify
+DynamicUser=yes
+SupplementaryGroups=dnscomplex-purevpn
+EnvironmentFile=/etc/dnscomplex-purevpn/portal.env
+StateDirectory=dnscomplex-purevpn-tls
+Environment=HOME=/var/lib/dnscomplex-purevpn-tls
+Environment=XDG_DATA_HOME=/var/lib/dnscomplex-purevpn-tls
+Environment=XDG_CONFIG_HOME=/var/lib/dnscomplex-purevpn-tls
+ExecStart=/opt/dnscomplex-purevpn/caddy run --config /etc/dnscomplex-purevpn/Caddyfile --adapter caddyfile
+Restart=on-failure
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target

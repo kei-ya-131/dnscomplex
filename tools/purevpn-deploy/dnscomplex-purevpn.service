@@ -1,0 +1,37 @@
+[Unit]
+Description=dnscomplex PureVPN node collector and private login backend
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=dnscomplex-purevpn
+Group=dnscomplex-purevpn
+RuntimeDirectory=dnscomplex-purevpn
+RuntimeDirectoryMode=0750
+StateDirectory=dnscomplex-purevpn
+StateDirectoryMode=0700
+UMask=0007
+Environment=HOME=/var/lib/dnscomplex-purevpn
+Environment=NODE_PATH=/opt/dnscomplex-purevpn/node_modules
+Environment=PUREVPN_CHROMIUM_PATH=/usr/bin/chromium
+EnvironmentFile=/etc/dnscomplex-purevpn/origin.env
+ExecStart=/usr/bin/python3 /opt/dnscomplex-purevpn/purevpn_server.py
+Restart=on-failure
+RestartSec=3s
+KillMode=control-group
+TimeoutStopSec=15s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+BindReadOnlyPaths=/etc/dnscomplex-purevpn/resolv.conf:/etc/resolv.conf
+IPAddressDeny=127.0.0.0/8 ::1/128 169.254.0.0/16 fe80::/10 10.0.0.0/8 100.64.0.0/10 172.16.0.0/12 192.168.0.0/16 fc00::/7
+MemoryMax=1300M
+TasksMax=384
+
+[Install]
+WantedBy=multi-user.target

@@ -24,10 +24,12 @@ class Unavailable(ValueError):
     pass
 CORE = (
     'web_operation_lifecycle', 'web_operation_contract', 'soak_resource_limits',
-    'web_mutation_consistency', 'profile_mutation_safety', 'state_transaction_safety',
+    'purevpn_probe', 'purevpn_selector', 'purevpn_server',
+    'web_mutation_consistency', 'profile_mutation_safety', 'state_transaction_safety', 'restore_xray_order',
+    'parallel_binding_restore',
     'domain_split_contract', 'egress_probe', 'xray_transport_profile',
     'watchdog_profile_isolation', 'profile_dataplane_probe', 'geosite_live_publication', 'redaction_crypto',
-    'quic_health_policy', 'routeros_client_failover', 'validation_runner', 'vm_acceptance', 'trace_domain_diagnostics',
+    'quic_health_policy', 'routeros_client_failover', 'routeros_client_path_contract', 'dns_failover_relay', 'routeros_dns_relay_integration', 'validation_runner', 'vm_acceptance', 'trace_domain_diagnostics',
 )
 SERVICES = (
     ('apple_ai_domain_sources', ['--native-srs']),
@@ -191,6 +193,7 @@ def main(argv=None):
             raise Unavailable(str(exc)) from exc
         if args.suite == 'core':
             commands = [('syntax', ['bash', '-n', 'install.sh'], 30),
+                        ('purevpn-payload', [sys.executable, 'tools/embed_purevpn.py', '--check'], 30),
                         ('installer-contract', ['bash', 'tests/install_contract_test.sh'], 1200)]
             commands += [(name, [sys.executable, f'tests/{name}_test.py'],
                           600 if name == 'web_operation_lifecycle' else 180) for name in CORE]

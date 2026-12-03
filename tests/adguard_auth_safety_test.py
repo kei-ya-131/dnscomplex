@@ -91,6 +91,30 @@ class AdGuardAuthSafety(unittest.TestCase):
                 self.assertTrue(actual["user_rules"])
                 self.assertEqual(self.target.stat().st_mode & 0o777, 0o600)
 
+    def test_reinstall_preserves_custom_adguard_filter_policy(self):
+        data = self.good_render()
+        policy = {
+            "filters": [{"id": 97531, "name": "Local", "enabled": True,
+                         "url": "http://127.0.0.1:19345/local-filter.txt"}],
+            "whitelist_filters": [],
+            "user_rules": ["||blocked.lab.test^"],
+            "filtering": {"blocking_mode": "null_ip", "protection_enabled": True,
+                          "filtering_enabled": True},
+        }
+        data.update(policy)
+        self.target.write_text(config_yaml(data))
+        after = self.good_render()
+        for field in ("filters", "whitelist_filters", "filtering"):
+            self.assertEqual(after[field], policy[field])
+        self.assertIn(policy["user_rules"][0], after["user_rules"])
+        self.assertTrue(any(rule.startswith("@@||") for rule in after["user_rules"]))
+        self.assertEqual(after["dns"]["port"], 53)
+        result = self.runtime()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        after_update = yaml.safe_load(self.target.read_text())
+        for field in policy:
+            self.assertEqual(after_update[field], after[field])
+
     def test_runtime_repairs_legacy_empty_users(self):
         self.good_render()
         text = self.target.read_text()

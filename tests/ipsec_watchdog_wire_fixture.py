@@ -66,6 +66,12 @@ class Watchdog:
         self.proxy = proxy
         self.initial_pid = proxy.pid
         self.certificate = certificate
+        # Keep every manager entry point on the same isolated dual-IPsec setup.
+        # The fixture does not start an Xray service.
+        config_env = root / 'etc/dnscomplex/config.env'
+        contents, count = re.subn(r"(?m)^XRAY_ENABLED='[01]'$", "XRAY_ENABLED='0'", config_env.read_text())
+        assert count == 1, "expected an installer-rendered XRAY_ENABLED setting"
+        config_env.write_text(contents)
         self.restarts = []
         self.private_bin = fixture.directory / 'bin'
         self.private_bin.mkdir()
@@ -88,6 +94,13 @@ class Watchdog:
         self.install('swanctl', f'''#!/bin/sh
 if [ "$*" = "--load-conns --file /etc/swanctl/swanctl.conf" ]; then
   cp {managed_swanctl} {isolated_swanctl} || exit 1
+fi
+if [ "$1" = "--load-conns" ] && [ "$2" = "--file" ] && [ -f "$3" ] && [ "$3" != "/etc/swanctl/swanctl.conf" ]; then
+  staged={isolated_swanctl}.wire-return
+  trap 'rm -f "$staged"' EXIT
+  cp "$3" "$staged" || exit 1
+  nsenter -t {client} --mount --net --root /usr/sbin/swanctl --load-conns --file /etc/swanctl/swanctl.conf.wire-return --uri unix:///var/run/charon.vici
+  exit "$?"
 fi
 exec nsenter -t {client} --mount --net --root /usr/sbin/swanctl "$@" --uri unix:///var/run/charon.vici
 ''')
@@ -424,12 +437,17 @@ def verify_watchdog(fixture, client_ns, certificate, watchdog, expect_drain=Fals
 
     else:
         assert watchdog.restarts, 'expected shipped static-bind restart during VIP reconciliation'
+        assert not wrong_exits and not bypasses, (wrong_exits, bypasses)
+        filter_chain = run(['nft', 'list', 'chain', 'inet', 'dnscomplex', 'forward']).stdout
+        assert re.search(r'counter packets [1-9]\d* bytes \d+ drop comment "dnscomplex-routeros-tun-no-direct-forward4"',
+                         filter_chain), filter_chain
         print(f'restart callers={watchdog.restart_origins.read_text().splitlines()}', flush=True)
 
 
 def verify_return_after_retirement(fixture, client_ns, certificate, watchdog, vips, candidate):
     generated = watchdog.root / 'etc/swanctl/swanctl.conf'
     generated.write_text((fixture.directory / 'client-swanctl/swanctl.conf').read_text())
+    canonical = generated.read_bytes()
     fixture.run(['nft', 'flush', 'set', 'inet', 'dnscomplex', 'ai_ready4'])
     assert watchdog.return_profile('ai', vips['ai']) == 75, 'temporarily closed gate aborted rollback'
     assert fixture.wait_installed('ai-next', candidate)
@@ -465,7 +483,7 @@ def verify_return_after_retirement(fixture, client_ns, certificate, watchdog, vi
         assert not re.search(r'^ai: #', before, re.M), before
         candidate_id = re.search(r'^ai-next: #(\d+), ESTABLISHED', before, re.M)[1]
         assert watchdog.return_profile('ai', vips['ai']) == 75  # Establish the return IKE.
-        assert f"vips = {vips['ai']}" in generated.read_text()
+        assert generated.read_bytes() == canonical, 'return rewrote the archived configuration'
         status = watchdog.return_profile('ai', vips['ai'])      # Prove it and switch new flows.
         assert status == 75, 'return must be pending while candidate has a live socket'
         assert re.search(rf'^ai-next: #{candidate_id}, ESTABLISHED',

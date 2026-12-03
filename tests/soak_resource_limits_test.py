@@ -108,7 +108,7 @@ class Limits(unittest.TestCase):
                 os.kill(pid,0)
                 stat=Path(f'/proc/{pid}/stat')
                 if stat.exists() and stat.read_text().split()[2]=='Z': break
-            except ProcessLookupError: break
+            except (ProcessLookupError, FileNotFoundError): break
             time.sleep(.02)
         else: os.kill(pid,signal.SIGKILL); self.fail('owned probe descendant survived timeout')
     def test_main_singleton_precedes_idle_work_and_sigterm_cleans_owned_groups(self):
@@ -139,7 +139,7 @@ class Limits(unittest.TestCase):
                     os.kill(child,0)
                     stat=Path(f'/proc/{child}/stat')
                     if stat.exists() and stat.read_text().split()[2]=='Z': break
-                except ProcessLookupError: break
+                except (ProcessLookupError, FileNotFoundError): break
                 time.sleep(.02)
             else: self.fail('runner termination left owned diagnostic descendant alive')
             dig.write_text('#!/bin/sh\necho 192.0.2.1\n')

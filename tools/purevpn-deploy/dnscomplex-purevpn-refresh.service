@@ -1,0 +1,8 @@
+[Unit]
+Description=Request a dnscomplex PureVPN catalog refresh
+Requires=dnscomplex-purevpn.service
+After=dnscomplex-purevpn.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/systemctl kill --kill-whom=main --signal=USR1 dnscomplex-purevpn.service

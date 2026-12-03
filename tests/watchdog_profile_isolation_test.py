@@ -28,8 +28,10 @@ class WatchdogProfileIsolationTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         return json.loads(result.stdout.splitlines()[-1])
 
-    def watchdog(self, route_rc="2", later_fail="0", budget_fail="0"):
+    def watchdog(self, route_rc="2", later_fail="0", budget_fail="0", lock_rc="0"):
         return self.run_shell(r'''
+RUN_DIR=$TEST_ROOT
+flock() { return "$LOCK_RC"; }
 watchdog_budget_start() {
   WATCHDOG_PROFILE_PROBE_FAILED=0
   [[ "$BUDGET_FAIL" == 0 ]]
@@ -43,10 +45,13 @@ watchdog_fail_closed() { : >"$TEST_ROOT/global-close"; }
 if watchdog_locked_cmd; then rc=0; else rc=$?; fi
 if [[ -e "$TEST_ROOT/global-close" ]]; then closed=true; else closed=false; fi
 printf '{"rc":%s,"global_closed":%s}\n' "$rc" "$closed"
-''', ROUTE_RC=route_rc, LATER_FAIL=later_fail, BUDGET_FAIL=budget_fail)
+''', ROUTE_RC=route_rc, LATER_FAIL=later_fail, BUDGET_FAIL=budget_fail, LOCK_RC=lock_rc)
 
     def test_local_probe_failure_does_not_close_both_profiles(self):
         self.assertEqual(self.watchdog(), {"rc": 1, "global_closed": False})
+
+    def test_watchdog_coalesces_with_route_startup(self):
+        self.assertEqual(self.watchdog(lock_rc="75"), {"rc": 0, "global_closed": False})
 
     def test_fatal_route_failure_still_closes_all(self):
         self.assertEqual(self.watchdog(route_rc="1"), {"rc": 1, "global_closed": True})
@@ -203,6 +208,96 @@ if repair_policy_routes_if_needed; then rc=0; else rc=$?; fi
 printf '{"rc":%s}\n' "$rc"
 ''', CN_RC=cn_rc)
                 self.assertEqual(result["rc"], expected)
+
+    def test_child_rekey_is_not_treated_as_a_missing_tunnel(self):
+        result = self.run_shell(r'''
+RUN_DIR=$TEST_ROOT
+watchdog_capture() {
+    if [[ "$3" == --list-conns ]]; then
+        printf 'ai: IKEv2\ncn: IKEv2\n'
+        return
+    fi
+    cat <<'SAS'
+ai: #1, ESTABLISHED, IKEv2, 1100110011001100_i 2200220022002200_r*
+  local  'ai.test' @ 192.0.2.1[4500] [10.250.1.22]
+  ai: #2, reqid 2, REKEYING, TUNNEL, ESP:AES_CBC-256/HMAC_SHA2_256_128
+    in  a1234567,    100 bytes,     1 packets
+    out b2345678,    100 bytes,     1 packets
+    local  10.250.1.22/32
+    remote 0.0.0.0/0
+cn: #3, ESTABLISHED, IKEv2, 3300330033003300_i 4400440044004400_r*
+  local  'cn.test' @ 192.0.2.1[4500] [10.251.1.15]
+  cn: #4, reqid 1, INSTALLED, TUNNEL, ESP:AES_CBC-256/HMAC_SHA2_256_128
+SAS
+}
+ipsec_dynamic_bind() { return 1; }
+profile_egress_gate_clear() { touch "$TEST_ROOT/closed-$1"; }
+watchdog_run() { touch "$TEST_ROOT/initiated-${@: -1}"; }
+if repair_ipsec_children_if_needed; then rc=0; else rc=$?; fi
+printf '{"rc":%s}\n' "$rc"
+''')
+        self.assertEqual(result, {"rc": 0})
+        self.assertFalse((self.root / "initiated-ai").exists())
+        self.assertFalse((self.root / "closed-ai").exists())
+
+    def test_rekey_preserves_only_the_previously_verified_kernel_path(self):
+        for case in ("same_path", "single_proof", "missing_spi", "wrong_interface",
+                     "wrong_vip", "route_drift", "closed_gate", "staged"):
+            with self.subTest(case=case):
+                result = self.run_shell(r'''
+RUN_DIR=$TEST_ROOT
+AI_MARK=769; AI_TABLE=301; AI_XFRM_ID=301
+CN_MARK=849; CN_TABLE=351; CN_EGRESS_MODE=xray
+ip() { :; }
+nft() { :; }
+profile_uses_ipsec() { [[ "$1" == ai ]]; }
+profile_egress_gate_clear() { if [[ "$1" == ai ]]; then touch "$TEST_ROOT/gate-closed"; fi; }
+profile_egress_gate_is_open() { [[ "$1" == cn || "$CASE" != closed_gate ]]; }
+profile_egress_gate_open() { :; }
+systemctl() { :; }
+ipsec_dynamic_bind() { return 1; }
+ipsec_interface_is_up() { :; }
+ipsec_policy_rule_present() { :; }
+ipsec_policy_route_matches() { [[ "$CASE" != route_drift ]]; }
+ipsec_nat_profile_matches() { :; }
+ipsec_bind_profile_matches() { :; }
+ipsec_probe_vip_set_matches() { :; }
+sync_ipsec_probe_vip_profile() { :; }
+sync_ipsec_nat_profile() { :; }
+lan_alias_nat_state_status() { return 1; }
+WATCHDOG_DEADLINE_MS=1000
+watchdog_capture() {
+    if [[ "$2" == ip ]]; then
+        printf 'src 192.0.2.1 dst 192.0.2.2\n   proto esp spi 0xb2345678 reqid 2 mode tunnel\n   if_id 0x12d\n'
+        [[ "$CASE" != missing_spi ]] || return 0
+        id=0x12d; [[ "$CASE" != wrong_interface ]] || id=0x15f
+        printf 'src 192.0.2.2 dst 192.0.2.1\n   proto esp spi 0xa1234567 reqid 2 mode tunnel\n   if_id %s\n' "$id"
+    else
+        cat <<'SAS'
+ai: #1, ESTABLISHED, IKEv2
+  local  'ai.test' @ 192.0.2.1[4500] [10.250.1.22]
+  ai: #2, reqid 2, REKEYING, TUNNEL, ESP:AES_CBC-256/HMAC_SHA2_256_128
+    in  a1234567,    100 bytes,     1 packets
+    out b2345678,    100 bytes,     1 packets
+SAS
+    fi
+}
+vip=10.250.1.22; [[ "$CASE" != wrong_vip ]] || vip=10.250.1.23
+count=2; [[ "$CASE" != single_proof ]] || count=1
+printf '%s %064d %s\n' "$vip" 0 "$count" >"$RUN_DIR/profile-dataplane-ai.success"
+strict=$(ipsec_vip ai || true)
+alias=$(ipsec_vip ai keep-rekey || true)
+WATCHDOG_DEADLINE_MS=0
+mode=; [[ "$CASE" != staged ]] || mode=defer
+if repair_policy_routes_if_needed "$mode"; then rc=0; else rc=$?; fi
+closed=false; [[ ! -e "$TEST_ROOT/gate-closed" ]] || closed=true
+proof=false; [[ ! -s "$RUN_DIR/profile-dataplane-ai.success" ]] || proof=true
+rm -f "$TEST_ROOT/gate-closed"
+printf '{"rc":%s,"closed":%s,"proof":%s,"strict":"%s","alias":"%s"}\n' "$rc" "$closed" "$proof" "$strict" "$alias"
+''', CASE=case)
+                self.assertEqual(result, {"rc": 0, "closed": case != "same_path",
+                                          "proof": case == "same_path", "strict": "",
+                                          "alias": "10.250.1.22" if case in ("same_path", "staged") else ""})
 
     def test_successful_same_vip_rekey_keeps_an_already_open_gate(self):
         helper = self.root / "probe"

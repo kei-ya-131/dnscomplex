@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh the dnscomplex PureVPN catalog daily
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+Unit=dnscomplex-purevpn-refresh.service
+
+[Install]
+WantedBy=timers.target

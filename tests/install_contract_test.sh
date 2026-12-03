@@ -375,7 +375,7 @@ assert_not_contains "$tmpdir/root/etc/smartdns/smartdns.conf" 'domain-set'
 assert_not_contains "$tmpdir/root/etc/smartdns/smartdns.conf" 'nameserver /domain-set'
 assert_not_contains "$tmpdir/root/etc/smartdns/smartdns.conf" 'nftset /domain-set'
 
-assert_contains "$tmpdir/root/etc/AdGuardHome/AdGuardHome.yaml" "    - '127.0.0.1:1053'"
+assert_contains "$tmpdir/root/etc/AdGuardHome/AdGuardHome.yaml" "    - 'tcp://127.0.0.1:1053'"
 assert_contains "$tmpdir/root/etc/AdGuardHome/AdGuardHome.yaml" 'http:'
 assert_contains "$tmpdir/root/etc/AdGuardHome/AdGuardHome.yaml" '  address: 127.0.0.1:3000'
 assert_not_contains "$tmpdir/root/etc/AdGuardHome/AdGuardHome.yaml" 'bind_host:'
@@ -1345,11 +1345,22 @@ installer_main_body=$(awk '
   END { printf "%s", last }
 ' "$repo_root/install.sh")
 case "$installer_main_body" in
-  *start_upgrade_dns_handoff*install_packages*enable_services*'DNSCOMPLEX_TIMER_MODE=1 dnscomplex update-geosite'*finish_upgrade_dns_handoff*start_installer_timers*) ;;
-  *) fail "upgrade DNS handoff must cover package and service changes through geosite publication" ;;
+  *start_upgrade_dns_handoff*install_packages*enable_services*finish_upgrade_dns_handoff*'DNSCOMPLEX_TIMER_MODE=1 dnscomplex update-geosite'*start_installer_timers*) ;;
+  *) fail "upgrade DNS handoff must cover package and service changes and release before live geosite publication" ;;
 esac
 assert_contains "$repo_root/install.sh" 'mktemp -d /var/tmp/dnscomplex-dns-upgrade.XXXXXX'
 assert_not_contains "$repo_root/install.sh" 'mktemp -d /run/dnscomplex-dns-upgrade.XXXXXX'
+# A temporary DNS process must be the PID we reap and cannot retain the
+# maintenance lock after the installer or restore command returns.
+assert_contains "$repo_root/install.sh" '(exec /usr/sbin/smartdns -f'
+assert_contains "$repo_root/install.sh" '(exec sing-box run'
+assert_contains "$repo_root/install.sh" '(exec /opt/AdGuardHome/AdGuardHome --web-addr 127.0.0.1:13000'
+assert_contains "$repo_root/install.sh" '8>&-) >"$dns_handoff/sing-box.log"'
+# Readiness DNS answers populate classification sets on the profile listeners.
+assert_contains "$repo_root/install.sh" '26053:example.com 26054:openai.com 26055:youku.com'
+
+
+
 case "$enable_services_body" in
   *reload_installer_firewall*'systemctl restart smartdns AdGuardHome sing-box xray-dnscomplex'*) ;;
   *) fail "installer must retain DNS handoff during firewall reload" ;;
@@ -1674,6 +1685,8 @@ assert_contains "$policy_tmp/root/var/lib/dnscomplex/routeros.rsc" 'url="http://
 assert_contains "$policy_tmp/root/var/lib/dnscomplex/routeros.rsc" 'dnscomplex-policy-to-vm-primary'
 assert_contains "$policy_tmp/root/var/lib/dnscomplex/routeros.rsc" 'dnscomplex-policy-to-vm-secondary'
 assert_contains "$policy_tmp/root/var/lib/dnscomplex/routeros.rsc" 'dnscomplex-fail-open'
+assert_not_contains "$policy_tmp/root/var/lib/dnscomplex/routeros.rsc" 'new-connection-mark=dnscomplex-fallback'
+assert_not_contains "$policy_tmp/root/var/lib/dnscomplex/routeros.rsc" 'dnscomplex-maintenance-https'
 assert_not_contains "$policy_tmp/root/var/lib/dnscomplex/routeros.rsc" '/ip/dhcp-server/network/set'
 assert_not_contains "$policy_tmp/root/var/lib/dnscomplex/routeros.rsc" 'src-address=192.168.50.0/24'
 assert_not_contains "$policy_tmp/root/var/lib/dnscomplex/routeros.rsc" '/interface/vlan/add'
@@ -1746,10 +1759,37 @@ EOF
 DNSCOMPLEX_ROOT="$single_policy_tmp/root" bash "$repo_root/install.sh" --dry-run --config "$single_policy_tmp/config.env"
 single_routeros="$single_policy_tmp/root/var/lib/dnscomplex/routeros.rsc"
 assert_contains "$single_routeros" '/system scheduler add name=dnscomplex-primary-health'
+assert_contains "$single_routeros" 'out-interface=$egress'
+assert_contains "$single_routeros" 'address-list-timeout=8s'
+observed_remove="$single_policy_tmp/root/var/lib/dnscomplex/routeros-observed-remove.rsc"
+assert_contains "$observed_remove" '/system script job remove'
+assert_contains "$observed_remove" 'dnscomplex-observed-proof-'
+assert_contains "$observed_remove" 'comment="dnscomplex-observed-auto"'
+
+assert_contains "$single_routeros" 'name=dnscomplex-primary-health interval=1s'
+assert_contains "$single_routeros" 'duration=2s idle-timeout=1s'
+assert_contains "$single_routeros" 'where script=[:jobname]'
+assert_contains "$single_routeros" ':if ($healthy = $disabled)'
+assert_contains "$single_routeros" ':local probeElapsed [:time { :set healthy [$probe] }]'
+assert_contains "$single_routeros" ':if ($probeElapsed < 800ms) do={ :delay (800ms - $probeElapsed) }'
+assert_contains "$single_routeros" ':if ($confirmation != $healthy)'
 assert_contains "$single_routeros" '/tool fetch url="http://192.168.50.200:9108/healthz"'
-assert_contains "$single_routeros" '/ip route disable [find where comment="dnscomplex-policy-to-vm-primary"]'
-assert_contains "$single_routeros" '/ip firewall mangle disable [find where comment="dnscomplex-policy-to-vm"]'
-assert_contains "$single_routeros" '/ip firewall nat enable [find where comment="dnscomplex-force-dns-udp" or comment="dnscomplex-force-dns-tcp"]'
+assert_contains "$single_routeros" 'connection-state=new connection-mark=no-mark action=mark-connection new-connection-mark=dnscomplex-fallback'
+assert_contains "$single_routeros" 'connection-mark=!dnscomplex-fallback action=mark-routing'
+maintenance_rule=$(awk '/comment=dnscomplex-maintenance-https$/{print}' "$single_routeros")
+assert_contains "$single_routeros" 'comment=dnscomplex-maintenance-https'
+case "$maintenance_rule" in
+  *'src-address-list=dnscomplex-clients dst-address-list=dnscomplex-maintenance-default dst-address-type=!local protocol=tcp dst-port=443 tcp-flags=syn,!ack connection-state=new connection-mark=no-mark action=mark-connection new-connection-mark=dnscomplex-fallback passthrough=yes disabled=yes comment=dnscomplex-maintenance-https') ;;
+  *) fail "maintenance HTTPS rule must be opt-in and restricted to explicitly approved destinations and new HTTPS TCP" ;;
+esac
+maintenance_mark_line=$(awk '/comment=dnscomplex-maintenance-https$/{print NR}' "$single_routeros")
+primary_mark_line=$(awk '/connection-mark=!dnscomplex-fallback action=mark-routing/ && /comment=dnscomplex-policy-to-vm$/{print NR}' "$single_routeros")
+fallback_mark_line=$(awk '/comment=dnscomplex-policy-fallback-tcp$/{print NR}' "$single_routeros")
+[[ "$maintenance_mark_line" -lt "$primary_mark_line" ]] || fail "maintenance rule must precede the primary routing rule"
+[[ "$primary_mark_line" -lt "$fallback_mark_line" ]] || fail "fallback TCP mark must follow the primary routing rule"
+assert_contains "$single_routeros" '/ip route disable $primary'
+assert_contains "$single_routeros" '/ip firewall mangle disable $marking'
+assert_contains "$single_routeros" '/ip firewall nat enable $dnsRules'
 assert_not_contains "$single_routeros" '/tool/netwatch/add'
 rm -rf "$single_policy_tmp"
 
@@ -1880,6 +1920,19 @@ case "$backup_body" in
   *acquire_maintenance_lock*sqlite_backup*'tar -czf'*) ;;
   *) fail "backup must lock, snapshot SQLite, then create the archive" ;;
 esac
+# Backup/restore stages can hold the full AdGuard data tree, so they must
+# default to disk-backed temporary storage instead of the system /tmp.
+for storage_function in backup_cmd restore_cmd state_transaction_verify_backup_cmd operation_journal_cmd update_software_impl; do
+  storage_body=$(awk -v fn="$storage_function" '
+    index($0, fn "() ") == 1 { inside=1 }
+    inside { print }
+    inside && /^[})][[:space:]]*$/ { exit }
+  ' "$tmpdir/root/usr/local/sbin/dnscomplex")
+  case "$storage_body" in
+    *'mktemp -d "${TMPDIR:-/var/tmp}/dnscomplex-'*) ;;
+    *) fail "$storage_function must default to disk-backed temporary storage" ;;
+  esac
+done
 update_software_body=$(awk '
   /^update_software_cmd\(\) \{/ { inside=1 }
   inside { print }

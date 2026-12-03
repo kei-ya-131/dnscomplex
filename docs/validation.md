@@ -16,7 +16,7 @@ core 包含 README 原有必跑清單、域名分類／Xray／狀態交易／wat
 
 退出碼：`0`＝全部 PASS；`1`＝FAIL；`2`＝環境不可用或有 SKIP。巢狀 unittest 的 `OK (skipped=N)` 會轉成 SKIP。每條命令有時間與 log 大小限制；逾時會終止其程序群組並等候退出。一般失敗會停止後續步驟，不能將未執行項目當作通過。突然斷電／SIGKILL 可能留下部分 log 而沒有 report，這亦不算通過。
 
-目前沒有鎖定為「已驗證」的跨元件版本組合；報告會保留每次實際版本。CI workflow 尚須在 GitHub 真正執行，才能取得 Debian 13 CI 證據。`core` 在 macOS 通過亦只代表該主機的回歸證據。
+全新安裝按 amd64／arm64 鎖定 sing-box 1.14.0、SmartDNS Release48.4、AdGuard Home v0.107.79 同 Xray v26.3.27 嘅下載檔及 SHA256。Debian 13 amd64 已驗證呢個組合，arm64 實機驗收待補。報告要記錄實際版本。私有 Debian 13 VM 可執行同一 workflow 測試入口。GitHub Actions 執行紀錄要以實際 workflow 結果為準。`core` 在 macOS 通過亦只代表該主機的回歸證據。
 
 ## 真實服務 binary 測試
 
@@ -125,8 +125,49 @@ profile 依當前 sing-box 設定中的 domain rule-set 及 route 次序判定�
 
 用固定 commit 的 CI artifact，核對其中的 `COMMIT` 和 `SHA256SUMS`，再將同一份 `install.sh` 用於全新 Debian 13 安裝、從 v0.3.1 升級及實機驗收。報告要記錄架構、四個元件實際版本和 installer SHA256。
 
-單機測試使用一部獨立 LAN 用戶端。閘道和 DNS 指向 RouterOS，並把該用戶端單獨加入 `dnscomplex-clients`。先記錄 DNS NAT、路由標記和出口封包，再於測試環境令 VM 不可達。核對 Netwatch 停用該路由、標記和 DNS redirect，並以新 TCP、UDP DNS 查詢及新 HTTPS 連線確認改走 RouterOS。恢復 VM 後，核對三條控制路徑重新啟用，AI、CN、default 新連線回到預期出口。使用新連線判斷切換，因為舊 conntrack 可保留原有轉送。
+單機測試使用一部獨立 LAN 用戶端，閘道同 DNS 指向 RouterOS。用 README 嘅用戶端範本生成限時試點，設定獨立 IP／MAC 規則及返程路由，並將試點客戶端排除喺共用 `dnscomplex-clients` 規則之外。記錄規則狀態同封包，再喺隔離或限時試點環境阻斷該客戶端嘅 VM DNS 同轉發。驗證 Scheduler 停用兩條 DNS 轉送及專用路由，改由 RouterOS 回覆 UDP／TCP DNS 同轉發新 HTTPS 連線。解除故障後，核對三條規則自動接返。用新連線判斷切換，因為舊 conntrack 可保留原有轉送。
 
-`/healthz` 提供整體 `status`、AI／CN 各自的 `profiles` 和維護鎖狀態 `maintenance`。維護鎖忙碌表示 watchdog 可能跳過一輪，需用當次日誌確認。RouterOS Netwatch 依 HTTP 狀態判定整機回退，監控可額外讀 JSON 辨識單一分流告警。驗收需測整機不可達、單一分流異常、維護及恢復四種情況。
+`/healthz` 提供整體 `status`、AI／CN 各自的 `profiles` 和維護鎖狀態 `maintenance`。維護鎖忙碌表示 watchdog 可能跳過一輪，需用當次日誌確認。單機 Scheduler 嘅整機探測依 HTTP 狀態判斷，監控可讀 JSON 辨識單一分流告警。啟用用戶端探測時，驗收要覆蓋 VM HTTP 仍正常但用戶端路徑中斷、恢復，以及探測仍運行時試點自然逾期。核對逾期後原路由已恢復、試點轉送及返程路由已移除。
 
 量度 AdGuard Home 重啟時，從同一測試客戶端連續送新的 UDP 和 TCP DNS 查詢，並平行執行 AI、CN、default HTTPS 探測。記錄每次查詢的起訖時間、回應碼及結果，與 systemd 重啟時間對齊，報告最長連續失敗時段及重啟前後對照。要在指定測試環境執行實際更新或設定變更，確認觸發 AdGuard Home 重啟。
+
+### RouterOS client probe expiry
+
+A probe can finish after its scheduler is removed. Before publishing either a
+healthy or failed result, the generated script verifies the scheduler name and
+profile fingerprint. This also prevents a previous installation's in-flight
+probe from changing a replacement profile.
+
+On isolated RouterOS 7.24.1, keep an HTTP health response in flight across the
+trial deadline. Verify that expiry removes the profile, restores the dedicated
+routing rule, and leaves it restored after the old probe finishes. Repeat with
+explicit removal and with a replacement profile under the same scheduler name.
+
+
+Every render receives a fresh installation identity, including non-trial renders
+with identical parameters. On isolated RouterOS, hold an old probe in its HTTP
+fetch, remove its profile, and import a new render with the same parameters.
+The old removal artifact must leave the replacement present. Release the old
+fetch with both failed and successful results and verify that neither changes
+the replacement routing or DNS state. A current probe must still enable healthy
+paths and disable failed paths.
+
+
+For same-file reimport, copy one install.rsc byte-for-byte and retain the removal
+script source from the first import. Hold that import's probe in an HTTP fetch,
+remove it, and reimport the identical file. Import both the old removal script
+and the original remove.rsc. The new scheduler must remain present. Release the
+old HTTP fetch with success and failure responses, wait for its script job to
+exit, and verify the replacement route and DNS state are unchanged. Verify that
+current healthy and failed probes still control all three rules and that the
+printed current removal command restores the original policy.
+
+For timed reimport, verify that an old commit artifact and old expiry job cannot
+disarm or remove a replacement trial. The replacement must still expire on its
+own timer. Keep installation ledgers during these tests; remove only the
+test-owned ledgers during final isolated-lab cleanup.
+
+The reimport cases execute imports, removals and commits sequentially.
+Concurrent imports and coordinated RouterOS/VM expiry across reboot are outside
+these cases. Retaining the RouterOS installation ledger is part of the replay
+protection being tested.

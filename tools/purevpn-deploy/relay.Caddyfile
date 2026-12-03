@@ -1,0 +1,49 @@
+{
+	admin off
+	auto_https disable_redirects
+	skip_install_trust
+}
+
+{$PUREVPN_HTTPS_ORIGIN} {
+	bind {$PUREVPN_BIND_IPV4}
+	tls internal
+	header {
+		Cache-Control "no-store"
+		Referrer-Policy "no-referrer"
+		X-Content-Type-Options "nosniff"
+	}
+	route {
+		@outside not remote_ip {$PUREVPN_LAN_CIDR}
+		respond @outside 403
+		redir /purevpn /purevpn/ 308
+		handle /purevpn/websockify {
+			header Content-Security-Policy "frame-ancestors 'self'; base-uri 'none'"
+			@wrongOrigin not header Origin {$PUREVPN_HTTPS_ORIGIN}
+			respond @wrongOrigin 403
+			forward_auth unix//run/dnscomplex-purevpn/panel.sock {
+				uri /view-authorize
+			}
+			reverse_proxy unix//run/dnscomplex-purevpn/ws.sock
+		}
+		handle_path /purevpn/* {
+			header Content-Security-Policy "frame-ancestors 'self'; base-uri 'none'"
+			basicauth {
+				operator {$PUREVPN_PORTAL_HASH}
+			}
+			respond /view-authorize 404
+			handle_path /novnc/* {
+				root * /usr/share/novnc
+				file_server
+			}
+			reverse_proxy unix//run/dnscomplex-purevpn/panel.sock {
+				header_up -Authorization
+			}
+		}
+		handle {
+			header Content-Security-Policy "frame-ancestors 'none'; base-uri 'none'"
+			reverse_proxy {$PUREVPN_WEB_UPSTREAM} {
+				header_down Set-Cookie "^(dnscomplex_session=.*)$" "$1; Secure"
+			}
+		}
+	}
+}

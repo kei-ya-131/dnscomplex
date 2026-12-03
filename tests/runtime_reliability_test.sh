@@ -527,6 +527,11 @@ case "${1:-}" in
     exit 0
     ;;
   start)
+    if [[ "$unit" == "${DNS_TEST_START_FAIL_ONCE_UNIT:-}" &&
+          ! -e "$DNS_TEST_SYSTEMCTL_FAIL_STATE" ]]; then
+      : >"$DNS_TEST_SYSTEMCTL_FAIL_STATE"
+      exit 9
+    fi
     set_unit_active "$unit"
     exit 0
     ;;
@@ -1188,6 +1193,11 @@ if [[ "${1:-}" == "--list-sas" ]]; then
     emit_ipsec_sa cn 2 "${DNS_TEST_CN_VIP:-}"
   fi
   [[ "${DNS_TEST_SWAN_LIST_FAIL:-0}" != "1" ]] || exit 9
+fi
+if [[ "${1:-}" == "--initiate" && "${3:-}" == "${DNS_TEST_IPSEC_DUPLICATE_CHILD:-}" ]]; then
+  printf '%s\n' "$3" >>"$DNS_TEST_IPSEC_STARTED"
+  echo 'duplicate CHILD_SA; concurrently initiated child already installed' >&2
+  exit 7
 fi
 if [[ "${1:-}" == "--initiate" && "${3:-}" == "${DNS_TEST_IPSEC_FAIL_CHILD:-}" ]]; then
   exit 9
@@ -2142,6 +2152,14 @@ assert_contains "$calls" 'swanctl --initiate --child cn'
 assert_call_before 'ip -4 -o addr show dev eth0 scope global' 'swanctl --load-all --noprompt'
 assert_call_before 'swanctl --load-all --noprompt' 'swanctl --initiate --child ai'
 assert_not_contains "$tmpdir/ipsec-ready-success.log" 'simulated optional plugin warning'
+reset_state
+DNS_TEST_IPSEC_START_EMPTY=1 DNS_TEST_IPSEC_DUPLICATE_CHILD=ai \
+  DNS_TEST_AI_VIP=10.64.0.1 DNS_TEST_CN_VIP=10.64.0.2 \
+  run_manager ipsec-ready >"$tmpdir/ipsec-ready-concurrent.log" 2>&1
+assert_call_count 'swanctl --initiate --child ai' 1
+assert_call_count 'swanctl --initiate --child cn' 1
+assert_contains "$tmpdir/ipsec-ready-concurrent.log" 'ai IPsec child is established with a virtual IPv4'
+
 
 reset_state
 if ! DNS_TEST_WAN_ROUTE=filtered_dev_elided DNS_TEST_IPSEC_START_EMPTY=1 \
@@ -2602,7 +2620,9 @@ printf 'must-survive\n' >"$fake_root/etc/unrelated.conf"
 reset_state
 DNS_TEST_INACTIVE_UNIT=systemd-resolved.service \
 DNS_TEST_DISABLED_UNIT=systemd-resolved.service \
+DNS_TEST_START_FAIL_ONCE_UNIT=dnscomplex-ipsec-ready.service \
 run_manager restore "$archive"
+assert_call_count 'systemctl start dnscomplex-ipsec-ready.service' 2
 [[ "$(cat "$fake_root/etc/strongswan.d/charon/dhcp.conf")" == "dhcp-plugin-before" ]] ||
   fail "restore did not replace a changed managed file"
 [[ ! -e "$fake_root/etc/systemd/network/10-dnscomplex-vlans.netdev" ]] ||
@@ -2613,8 +2633,8 @@ assert_contains "$calls" 'systemctl daemon-reload'
 assert_contains "$calls" 'systemctl enable smartdns.service'
 assert_contains "$calls" 'systemctl restart smartdns.service'
 assert_call_before 'systemctl restart dnscomplex-network-ready.service' \
-  'systemctl restart dnscomplex-routing.service'
-assert_call_before 'systemctl restart dnscomplex-routing.service' \
+  'systemctl start dnscomplex-routing.service'
+assert_call_before 'systemctl start dnscomplex-routing.service' \
   'systemctl restart smartdns.service'
 assert_contains "$calls" 'systemctl disable systemd-resolved.service'
 assert_contains "$calls" 'systemctl stop systemd-resolved.service'
@@ -2629,10 +2649,12 @@ if find "$fake_root/var/lib/dnscomplex-restore" -name 'transaction.*' -print -qu
 fi
 
 compat_stage="$tmpdir/format2-compat-stage"
-compat_archive="$tmpdir/format2-without-redactor.tar.gz"
+compat_archive="$tmpdir/format2-without-new-helpers.tar.gz"
 cp -a "$extract" "$compat_stage"
 rm -rf "$compat_stage/usr/local/lib/dnscomplex-redact"
-grep -Fv $'\tusr/local/lib/dnscomplex-redact' \
+rm -f "$compat_stage/usr/local/lib/dnscomplex-routeros/dns-relay.py"
+grep -Fv -e $'\tusr/local/lib/dnscomplex-redact' \
+  -e $'\tusr/local/lib/dnscomplex-routeros/dns-relay.py' \
   "$compat_stage/.dnscomplex-backup/manifest.tsv" \
   >"$compat_stage/.dnscomplex-backup/manifest.tsv.new"
 mv "$compat_stage/.dnscomplex-backup/manifest.tsv.new" \
@@ -2641,12 +2663,16 @@ mv "$compat_stage/.dnscomplex-backup/manifest.tsv.new" \
   ./.dnscomplex-backup ./etc ./usr ./var
 printf 'current-redactor\n' \
   >"$fake_root/usr/local/lib/dnscomplex-redact/redact.py"
+mkdir -p "$fake_root/usr/local/lib/dnscomplex-routeros"
+printf 'current-relay\n' >"$fake_root/usr/local/lib/dnscomplex-routeros/dns-relay.py"
 reset_state
 DNS_TEST_INACTIVE_UNIT=systemd-resolved.service \
 DNS_TEST_DISABLED_UNIT=systemd-resolved.service \
 run_manager restore "$compat_archive"
 [[ "$(cat "$fake_root/usr/local/lib/dnscomplex-redact/redact.py")" == "current-redactor" ]] ||
   fail "format-2 compatibility restore replaced an optional path omitted by the archive"
+[[ "$(cat "$fake_root/usr/local/lib/dnscomplex-routeros/dns-relay.py")" == "current-relay" ]] ||
+  fail "format-2 compatibility restore replaced the relay helper omitted by the archive"
 
 recovery_helper="$render_root/usr/local/libexec/dnscomplex-restore-recover"
 crash_dst="$fake_root/etc/dnscomplex/crash.conf"

@@ -1,0 +1,82 @@
+const assert = require('node:assert/strict');
+const { mkdtemp, readFile, rm, writeFile } = require('node:fs/promises');
+const { tmpdir } = require('node:os');
+const { join } = require('node:path');
+const { test } = require('node:test');
+const { chromium } = require('playwright');
+const { collectToFile } = require('../tools/purevpn_collect.cjs');
+
+const regions = {
+  China: ['Beijing', 'Shanghai', 'Other'],
+  'United States': ['Seattle', 'Las Vegas'],
+  Japan: ['Tokyo'],
+  Taiwan: ['Taipei'],
+  'United Kingdom': ['London'],
+  Australia: ['Sydney'],
+};
+
+function portalPage(wrongLocation) {
+  return `<h2>Manual Configuration</h2><main></main><dialog></dialog><script>
+    const regions = ${JSON.stringify(regions)};
+    const dialog = document.querySelector('dialog');
+    for (const [region, cities] of Object.entries(regions)) {
+      const card = document.createElement('section');
+      card.innerHTML = '<div><div><h3>'+region+'</h3><p>'+cities.length+' 位置</p></div><button></button></div><div></div>';
+      card.querySelector('button').onclick = () => {
+        document.querySelectorAll('section > div:nth-child(2)').forEach(el => el.replaceChildren());
+        for (const city of cities) {
+          const row = document.createElement('div');
+          row.innerHTML = '<div><div><h3>'+city+'</h3></div></div><button>下载</button>';
+          row.querySelector('button').onclick = () => {
+            dialog.innerHTML = '<select><option>选择协议</option><option>IKEV</option></select><button>生成</button><button>Cancel</button>';
+            dialog.lastElementChild.onclick = () => dialog.close();
+            dialog.querySelector('button').onclick = () => {
+              if (dialog.querySelector('select').value !== 'IKEV') return;
+              if (city === 'Las Vegas') {
+                dialog.insertAdjacentHTML('beforeend', '<p>City Not Allowed !</p>');
+                return;
+              }
+              const location = ${JSON.stringify(wrongLocation)} && city === 'Seattle' ? 'Miami' : city;
+              const host = city.toLowerCase()+'-ikev.ptoserver.com';
+              dialog.innerHTML = '<h3>IKEV Server Address</h3><p>位置: '+location+', '+region+'</p><p>服务器:</p><p>'+host+'</p><button>Cancel</button>';
+              dialog.lastElementChild.onclick = () => dialog.close();
+            };
+            dialog.showModal();
+          };
+          card.lastElementChild.append(row);
+        }
+      };
+      document.querySelector('main').append(card);
+    }
+  </script>`;
+}
+
+test('collects each eligible city and preserves the prior export if the portal returns the wrong city', async () => {
+  const folder = await mkdtemp(join(tmpdir(), 'dnscomplex-purevpn-test-'));
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage();
+    const destination = join(folder, 'candidates.json');
+    await page.setContent(portalPage(false));
+    await collectToFile(page, destination);
+    const snapshot = JSON.parse(await readFile(destination, 'utf8'));
+    assert.deepEqual(snapshot.candidates, [
+      { profile: 'cn', region: 'CN', city: 'Beijing', hostname: 'beijing-ikev.ptoserver.com' },
+      { profile: 'cn', region: 'CN', city: 'Shanghai', hostname: 'shanghai-ikev.ptoserver.com' },
+      { profile: 'ai', region: 'US', city: 'Seattle', hostname: 'seattle-ikev.ptoserver.com' },
+      { profile: 'ai', region: 'JP', city: 'Tokyo', hostname: 'tokyo-ikev.ptoserver.com' },
+      { profile: 'ai', region: 'TW', city: 'Taipei', hostname: 'taipei-ikev.ptoserver.com' },
+      { profile: 'ai', region: 'GB', city: 'London', hostname: 'london-ikev.ptoserver.com' },
+      { profile: 'ai', region: 'AU', city: 'Sydney', hostname: 'sydney-ikev.ptoserver.com' },
+    ]);
+    assert.deepEqual(snapshot.excluded, [{ profile: 'ai', region: 'US', city: 'Las Vegas', reason: 'city-not-allowed' }]);
+    await writeFile(destination, 'previous confirmed snapshot\n');
+    const changedPortal = await browser.newPage();
+    await changedPortal.setContent(portalPage(true));
+    await assert.rejects(collectToFile(changedPortal, destination), /Seattle/);
+    assert.equal(await readFile(destination, 'utf8'), 'previous confirmed snapshot\n');
+  } finally {
+    await browser.close();
+    await rm(folder, { recursive: true, force: true });
+  }
+});

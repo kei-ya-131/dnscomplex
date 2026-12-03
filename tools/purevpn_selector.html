@@ -1,0 +1,376 @@
+<!-- PureVPN selector fragment: insert after the AI/CN summary section. -->
+<style>
+  #purevpnSelector .section-head { flex-wrap:wrap; align-items:flex-start; }
+  #purevpnSelector .purevpn-login { margin:0 0 12px; border:1px solid var(--line); border-radius:8px; }
+  #purevpnSelector .purevpn-login summary, #purevpnSelector a.purevpn-login-button { padding:10px 12px; cursor:pointer; color:var(--accent); font-weight:600; }
+  #purevpnSelector a.purevpn-login-button { display:block; text-decoration:none; }
+  #purevpnLoginFrame { display:block; width:100%; height:220px; border:0; border-top:1px solid var(--line); border-radius:0 0 8px 8px; }
+  #purevpnSelector .purevpn-tabs { display:flex; gap:8px; flex-wrap:wrap; }
+  #purevpnSelector .purevpn-tabs [aria-selected="true"] { background:#e9f2ff; border-color:#b7d4fa; color:#073b75; }
+  #purevpnSelector input[type="radio"] { width:auto; accent-color:var(--accent); }
+  #purevpnSelector [type="button"]:disabled { opacity:.55; cursor:not-allowed; }
+  #purevpnSelector .purevpn-result-detail { display:block; margin-top:4px; color:var(--muted); }
+  #purevpnSelector td:nth-child(3) { overflow-wrap:anywhere; }
+</style>
+<section id="purevpnSelector" aria-labelledby="purevpnTitle">
+  <div class="section-head">
+    <div>
+      <h2 id="purevpnTitle">PureVPN 節點</h2>
+      <p class="muted" style="margin:4px 0 0">更新可用 IKEv2 節點，先按服務實測，再分別套用到 AI 或 CN。</p>
+    </div>
+    <div class="row">
+      <button type="button" id="purevpnRefresh">重新讀取清單</button>
+    </div>
+  </div>
+  <!-- PUREVPN_LOGIN -->
+  <div class="purevpn-tabs" role="tablist" aria-label="選擇出口">
+    <button type="button" role="tab" id="purevpnTabAi" aria-controls="purevpnPanel" aria-selected="true" data-purevpn-profile="ai">AI 出口</button>
+    <button type="button" role="tab" id="purevpnTabCn" aria-controls="purevpnPanel" aria-selected="false" data-purevpn-profile="cn">CN 出口</button>
+  </div>
+  <div id="purevpnPanel" role="tabpanel" aria-labelledby="purevpnTabAi" tabindex="0">
+    <div id="purevpnNotice" class="help-card" role="status" aria-live="polite" style="margin-top:12px">
+      <h3 id="purevpnStatusTitle">正在讀取節點清單…</h3>
+      <p id="purevpnStatusText">讀取完成後可按地區和城市篩選。</p>
+    </div>
+    <div class="summary-grid" style="margin-top:12px">
+      <div class="summary-card"><small>目前節點</small><strong id="purevpnCurrent" style="font-size:16px">讀取中…</strong><small id="purevpnCurrentMode"></small></div>
+      <div class="summary-card"><small>測試狀態</small><strong id="purevpnState" style="font-size:16px">尚未測試</strong><small id="purevpnCollectedAt">清單時間：讀取中…</small></div>
+    </div>
+    <div class="grid" style="margin-top:12px">
+      <div class="field"><label for="purevpnRegion">地區</label><select id="purevpnRegion"><option value="">全部地區</option></select></div>
+      <div class="field"><label for="purevpnCity">城市</label><select id="purevpnCity"><option value="">全部城市</option></select></div>
+    </div>
+    <div id="purevpnServicePicker" class="field" hidden>
+      <span class="form-hint">AI 實測服務（可複選，只推薦全部指定服務均通過的節點）</span>
+      <div id="purevpnServices" class="row" aria-label="AI 實測服務"></div>
+    </div>
+    <div class="row" style="margin:10px 0">
+      <button type="button" id="purevpnTestSelected">實測所選節點</button>
+      <button type="button" id="purevpnTestFiltered">實測目前篩選</button>
+      <button type="button" id="purevpnTestAll">實測全部節點（AI／CN）</button>
+      <span class="form-hint" id="purevpnTestHint"></span>
+    </div>
+    <div id="purevpnTableWrap" style="overflow-x:auto">
+      <table aria-label="PureVPN 候選節點">
+        <thead><tr><th scope="col">選擇</th><th scope="col">地區 / 城市</th><th scope="col">伺服器</th><th scope="col">健康</th><th scope="col">推薦</th></tr></thead>
+        <tbody id="purevpnRows"><tr><td colspan="5" class="muted">正在載入…</td></tr></tbody>
+      </table>
+    </div>
+    <div class="row" style="justify-content:space-between;margin-top:12px">
+      <span id="purevpnApplyHelp" class="form-hint">需先完成有效實測，再選擇通過測試的新節點。</span>
+      <button type="button" class="primary" id="purevpnApply" disabled>確認並套用到 AI</button>
+    </div>
+  </div>
+</section>
+<script>
+(() => {
+  'use strict';
+  const root = document.getElementById('purevpnSelector');
+  if (!root) return;
+  const $ = (id) => document.getElementById(id);
+  const evidenceTtlMs = 10 * 60 * 1000;
+  const allowedAiRegions = new Set(['US', 'JP', 'TW', 'GB', 'AU']);
+  let profile = 'ai';
+  let catalog = null;
+  let report = null;
+  let busy = false;
+  let selection = '';
+  let freshEvidence = null;
+  let statusRequest = 0;
+  let lastExpiryCheck = Date.now();
+
+  const canonicalRegion = (candidate) => String(candidate.region || '').toUpperCase();
+  const candidates = () => (catalog?.candidates || []).filter((item) => item.profile === profile &&
+    (profile !== 'ai' || allowedAiRegions.has(canonicalRegion(item))));
+  const resultFor = (hostname) => report?.results?.find((item) => item.hostname === hostname);
+  const statusLabels = {
+    idle: '尚未測試', testing: '正在實測', ready: '實測完成', applying: '正在套用',
+    applied: '已套用', failed: '操作失敗', 'rolled-back': '已回復原設定',
+    'recovery-required': '需要檢查回復狀態'
+  };
+  function setNotice(title, message, tone = '') {
+    $('purevpnStatusTitle').textContent = title;
+    $('purevpnStatusText').textContent = message || '';
+    const box = $('purevpnNotice');
+    box.className = `help-card${tone ? ` ${tone}` : ''}`;
+  }
+  function setBusy(value) {
+    busy = value;
+    for (const control of root.querySelectorAll('[data-purevpn-profile], #purevpnServices input, #purevpnRefresh, #purevpnRefreshStatus, #purevpnRegion, #purevpnCity, #purevpnTestSelected, #purevpnTestFiltered, #purevpnTestAll')) {
+      control.disabled = value;
+    }
+    render();
+  }
+  function regionLabel(code) {
+    return ({CN:'中國大陸',HK:'香港',SG:'新加坡',US:'美國',JP:'日本',TW:'台灣',GB:'英國',AU:'澳洲'})[code] || code || '未知地區';
+  }
+  function selectedServices() {
+    return [...$('purevpnServices').querySelectorAll('input[type="checkbox"]:checked')].map((input) => input.value);
+  }
+  function updateFilters() {
+    const rows = candidates();
+    const region = $('purevpnRegion').value;
+    const cities = [...new Set(rows.filter((item) => !region || canonicalRegion(item) === region).map((item) => item.city).filter(Boolean))].sort();
+    const oldCity = $('purevpnCity').value;
+    $('purevpnCity').replaceChildren(new Option('全部城市', ''));
+    for (const city of cities) $('purevpnCity').add(new Option(city, city));
+    if (cities.includes(oldCity)) $('purevpnCity').value = oldCity;
+  }
+  function filteredCandidates() {
+    const region = $('purevpnRegion').value;
+    const city = $('purevpnCity').value;
+    return candidates().filter((item) => (!region || canonicalRegion(item) === region) && (!city || item.city === city));
+  }
+  function isEvidenceFresh() {
+    return Boolean(freshEvidence && freshEvidence.profile === profile && Date.now() - freshEvidence.at < evidenceTtlMs &&
+      (profile === 'cn' || freshEvidence.services.join('|') === selectedServices().join('|')));
+  }
+  function eligibleResult(result) {
+    if (!result?.passed) return false;
+    if (profile === 'cn') return String(result.country || '').toUpperCase() === 'CN';
+    return allowedAiRegions.has(String(result.country || '').toUpperCase());
+  }
+  function freshResult(result) {
+    return eligibleResult(result) && Date.now() - (result.tested_at ?? report?.tested_at) * 1000 < evidenceTtlMs;
+  }
+  function applyTarget() {
+    const result = resultFor(selection);
+    return isEvidenceFresh() && freshResult(result) && selection !== catalog?.current?.[profile]?.hostname ? selection : '';
+  }
+  function render() {
+    const current = catalog?.current?.[profile] || {};
+    $('purevpnCurrent').textContent = current.hostname || '未設定 / 未知';
+    $('purevpnCurrentMode').textContent = current.mode ? `模式：${current.mode}` : '';
+    $('purevpnState').textContent = statusLabels[report?.state] || statusLabels.idle;
+    $('purevpnState').className = report?.state === 'failed' || report?.state === 'recovery-required' ? 'bad' : '';
+    $('purevpnApply').textContent = `確認並套用到 ${profile.toUpperCase()}`;
+    const eligible = filteredCandidates();
+    const rows = $('purevpnRows');
+    rows.replaceChildren();
+    if (!eligible.length) {
+      const tr = document.createElement('tr'); const td = document.createElement('td');
+      td.colSpan = 5; td.className = 'muted';
+      td.textContent = profile === 'cn' ? '目前篩選沒有中國大陸節點；不會以香港代替。' : '此地區目前沒有符合 AI 首階段範圍的節點。';
+      tr.append(td); rows.append(tr);
+    }
+    for (const item of eligible) {
+      const result = resultFor(item.hostname);
+      const tr = document.createElement('tr');
+      const choose = document.createElement('td');
+      const radio = document.createElement('input'); radio.type = 'radio'; radio.name = 'purevpnNode'; radio.value = item.hostname;
+      radio.checked = selection === item.hostname; radio.setAttribute('aria-label', `選擇 ${item.city || item.hostname}`);
+      radio.disabled = busy; radio.addEventListener('change', () => { selection = item.hostname; render(); }); choose.append(radio);
+      const place = document.createElement('td'); place.textContent = `${regionLabel(canonicalRegion(item))} · ${item.city || '城市未知'}`;
+      const host = document.createElement('td'); host.textContent = item.hostname || '';
+      const health = document.createElement('td');
+      const healthBadge = document.createElement('span'); healthBadge.className = `badge ${result ? (eligibleResult(result) ? 'ok' : 'bad') : ''}`;
+      const failure = {cn_rejected_hk_exit:'香港出口不合格',cn_exit_not_mainland:'出口不在中國大陸',ai_exit_country_not_allowed:'出口地區不符',ai_rejected_hk_exit:'出口地區不符',service_stability_below_threshold:'服務穩定性未達標',service_fetch_failed:'出口 HTTPS 測試未通過',ike_child_not_installed:'隧道未建立'};
+      healthBadge.textContent = result ? (eligibleResult(result) ? '通過' : (failure[result.reason] || '未通過')) : '未測試'; health.append(healthBadge);
+      if (result) {
+        const details = [];
+        if (result.country) details.push(`實測出口 ${regionLabel(result.country)}`);
+        if (result.country && Number.isFinite(result.latency_ms)) details.push(`${result.latency_ms} ms`);
+        if (details.length) { const small = document.createElement('small'); small.className = 'purevpn-result-detail'; small.textContent = details.join(' · '); health.append(small); }
+      }
+      const recommended = document.createElement('td');
+      const isRecommended = report?.recommended === item.hostname && isEvidenceFresh() && freshResult(result);
+      if (isRecommended) { const badge = document.createElement('span'); badge.className = 'badge ok'; badge.textContent = '實測推薦'; recommended.append(badge); }
+      else recommended.textContent = item.hostname === current.hostname ? '目前使用' : '—';
+      tr.append(choose, place, host, health, recommended); rows.append(tr);
+    }
+    const target = applyTarget();
+    $('purevpnApply').disabled = busy || !target;
+    if (!isEvidenceFresh()) $('purevpnApplyHelp').textContent = '請先完成實測，結果有效 10 分鐘。';
+    else if (!target) $('purevpnApplyHelp').textContent = profile === 'cn' ? '只接受通過實測且出口國家為中國大陸（CN）的新節點；沒有合資格節點時保留原設定。' : '請選擇已通過指定服務實測、且不是目前節點的新節點。';
+    else $('purevpnApplyHelp').textContent = `準備將 ${target} 套用到 ${profile.toUpperCase()}；按下後會再次確認。`;
+    $('purevpnTestHint').textContent = `${eligible.length} 個符合篩選 · 共 ${catalog?.candidates?.length || 0} 個候選`;
+  }
+  function setProfile(next) {
+    profile = next;
+    selection = '';
+    report = null;
+    freshEvidence = null;
+    for (const tab of root.querySelectorAll('[data-purevpn-profile]')) tab.setAttribute('aria-selected', String(tab.dataset.purevpnProfile === profile));
+    $('purevpnPanel').setAttribute('aria-labelledby', `purevpnTab${profile === 'ai' ? 'Ai' : 'Cn'}`);
+    $('purevpnRegion').replaceChildren(new Option('全部地區', ''));
+    const regions = [...new Set(candidates().map(canonicalRegion).filter(Boolean))].sort();
+    for (const region of regions) $('purevpnRegion').add(new Option(regionLabel(region), region));
+    $('purevpnRegion').value = '';
+    updateFilters();
+    $('purevpnServicePicker').hidden = profile !== 'ai';
+    setNotice(profile === 'cn' ? 'CN 只接受中國大陸出口' : 'AI 服務實測', profile === 'cn' ? '測試時會核對出口國家為 CN；香港節點不會作為後備。' : '第 1 階段只測試美國、日本、台灣、英國及澳洲節點。');
+    loadStatus().catch((error) => setNotice('讀取測試狀態失敗', error.message, ''));
+    render();
+  }
+  async function apiJson(path, options) {
+    if (typeof window.api === 'function') return window.api(path, options);
+    const response = await fetch(path, options);
+    const raw = await response.text();
+    let data = {};
+    try { data = raw ? JSON.parse(raw) : {}; } catch { data = {message: raw}; }
+    if (!response.ok) throw new Error(data.message || raw || `HTTP ${response.status}`);
+    return data;
+  }
+  async function loadCatalog() {
+    if (catalog) { freshEvidence = null; report = null; }
+    setNotice('正在讀取節點清單…', '請稍候。');
+    try {
+      catalog = await apiJson('/api/purevpn/catalog');
+      const collected = catalog.collected_at ? new Date(catalog.collected_at) : null;
+      $('purevpnCollectedAt').textContent = `清單時間：${collected && !Number.isNaN(collected.valueOf()) ? collected.toLocaleString() : '未知'}`;
+      $('purevpnRegion').replaceChildren(new Option('全部地區', ''));
+      for (const region of [...new Set(candidates().map(canonicalRegion).filter(Boolean))].sort()) $('purevpnRegion').add(new Option(regionLabel(region), region));
+      updateFilters();
+      $('purevpnServices').replaceChildren();
+      for (const service of (catalog.services || [])) {
+        const label = document.createElement('label'); label.className = 'badge'; label.style.cursor = 'pointer';
+        const input = document.createElement('input'); input.type = 'checkbox'; input.value = service.id; input.checked = service.id === 'openai'; input.style.width = 'auto'; input.style.margin = '0 5px 0 0'; input.disabled = busy;
+        label.append(input, document.createTextNode(service.label || service.id)); $('purevpnServices').append(label);
+      }
+      setNotice('節點清單已載入', `${candidates().length} 個 ${profile.toUpperCase()} 候選節點。${profile === 'cn' ? '只列出中國大陸節點。' : 'AI 候選限美國、日本、台灣、英國及澳洲。'}`);
+      await loadStatus();
+    } catch (error) {
+      catalog = null;
+      $('purevpnRows').replaceChildren();
+      const tr = document.createElement('tr'); const td = document.createElement('td'); td.colSpan = 5; td.className = 'muted'; td.textContent = '節點清單暫時無法讀取。'; tr.append(td); $('purevpnRows').append(tr);
+      $('purevpnCollectedAt').textContent = '清單時間：無法讀取';
+      setNotice('讀取節點清單失敗', error.message || '請稍後重試。');
+      render();
+    }
+  }
+  async function loadStatus() {
+    if (!catalog) return;
+    const requestedProfile = profile;
+    const request = ++statusRequest;
+    const data = await apiJson(`/api/purevpn/status?profile=${encodeURIComponent(requestedProfile)}`);
+    if (request !== statusRequest || requestedProfile !== profile) return data;
+    report = data;
+    freshEvidence = null;
+    if (['ready', 'applied', 'rolled-back'].includes(data.state) && Number.isFinite(data.tested_at)) {
+      freshEvidence = {profile, at:data.tested_at * 1000, services:data.services || []};
+    }
+    $('purevpnState').textContent = statusLabels[data.state] || data.state || statusLabels.idle;
+    if (['failed', 'rolled-back', 'recovery-required'].includes(data.state)) setNotice(statusLabels[data.state], data.message || (data.state === 'rolled-back' ? '原有設定已回復。' : '操作未完成。'));
+    else if (data.message) setNotice(statusLabels[data.state] || '狀態更新', data.message);
+    render();
+    return data;
+  }
+  async function waitForStatus(pending, timeout = 480000) {
+    const deadline = Date.now() + timeout;
+    while (Date.now() < deadline) {
+      const state = await loadStatus();
+      if (state?.state !== pending) return state;
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+    }
+    throw new Error('背景工作仍在進行，請稍後刷新狀態。');
+  }
+  async function runTest(scope) {
+    const candidatesToTest = scope === 'filtered' ? filteredCandidates().map((node) => node.hostname) :
+      [...root.querySelectorAll('input[name="purevpnNode"]:checked')].map((node) => node.value);
+    if (scope !== 'all' && !candidatesToTest.length) { setNotice('未選節點', '請先選擇節點，或調整地區／城市篩選。'); return; }
+    const services = profile === 'ai' || scope === 'all' ? selectedServices() : [];
+    if ((profile === 'ai' || scope === 'all') && !services.length) { setNotice('未選實測服務', '請在 AI 出口選擇至少一項服務。'); return; }
+    setBusy(true);
+    report = {state:'testing', results:[], recommended:null};
+    freshEvidence = null;
+    setNotice('正在實測節點…', '閘道會依次實測候選節點，關閉此頁後亦會繼續。');
+    try {
+      const headers = {'Content-Type':'application/json', 'X-Dnscomplex-PureVPN':'1'};
+      const filter = scope === 'filtered' ? {region:$('purevpnRegion').value, city:$('purevpnCity').value} : {};
+      const payload = {profile, services, scope, ...filter};
+      if (scope === 'selected') payload.hostnames = candidatesToTest;
+      const accepted = await apiJson('/api/purevpn/test', {method:'POST', headers, body:JSON.stringify(payload)});
+      const next = await waitForStatus('testing', Math.max(480000, (85 * accepted.total + 150) * 1000));
+      if (['ready', 'applied'].includes(next?.state)) {
+        const reportedHosts = new Set((next.results || []).map((result) => result.hostname));
+        const reportedServices = [...new Set(next.services || [])].sort();
+        if ((scope === 'selected' && !candidatesToTest.every((hostname) => reportedHosts.has(hostname))) ||
+            reportedServices.join('|') !== (profile === 'ai' ? [...services].sort().join('|') : '')) {
+          throw new Error('實測回報未涵蓋本次所選節點或服務，請重新實測後再套用。');
+        }
+        if (scope === 'all') setNotice('全量實測完成', `已完成 ${next.completed}／${next.total} 個節點，可分別查看 AI 同 CN 結果。`);
+      } else {
+        setNotice(statusLabels[next?.state] || '實測失敗', next?.message || '實測未完成，原設定不變。');
+      }
+    } catch (error) {
+      setNotice('實測失敗', `${error.message || '請稍後重試。'} 原設定未變更。`);
+      try { await loadStatus(); } catch { /* Preserve the original failure message. */ }
+    } finally { setBusy(false); }
+  }
+  async function applySelected() {
+    const hostname = applyTarget();
+    if (!hostname || busy) return;
+    const destination = profile.toUpperCase();
+    if (!window.confirm(`確認把 ${hostname} 套用到 ${destination}？若套用失敗，系統會嘗試回復原設定。`)) return;
+    setBusy(true);
+    setNotice(`正在套用到 ${destination}…`, hostname);
+    try {
+      const headers = {'Content-Type':'application/json', 'X-Dnscomplex-PureVPN':'1'};
+      await apiJson('/api/purevpn/apply', {method:'POST', headers, body:JSON.stringify({profile, hostname})});
+      const next = await waitForStatus('applying');
+      if (next.state === 'applied') {
+        await loadCatalog();
+        freshEvidence = null;
+        setNotice(`已套用到 ${destination}`, `${hostname} 已設為新節點。`);
+      } else if (next.state === 'rolled-back') setNotice('套用失敗，已回復原設定', next.message || '原節點設定已還原。');
+      else if (next.state === 'recovery-required') setNotice('需要檢查回復狀態', next.message || '請先檢查目前出口狀態。');
+      else setNotice(statusLabels[next.state] || '套用未完成', next.message || '原設定會保留。');
+    } catch (error) {
+      setNotice('套用失敗', `${error.message || '請檢查出口狀態。'}；如系統回報 recovery-required，請先處理回復狀態。`);
+      try { await loadStatus(); } catch { /* Preserve the apply error. */ }
+    } finally { setBusy(false); }
+  }
+  root.querySelectorAll('[data-purevpn-profile]').forEach((tab) => {
+    tab.addEventListener('click', () => setProfile(tab.dataset.purevpnProfile));
+    tab.addEventListener('keydown', (event) => {
+      if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+        event.preventDefault(); const next = tab.dataset.purevpnProfile === 'ai' ? 'cn' : 'ai';
+        root.querySelector(`[data-purevpn-profile="${next}"]`).focus(); setProfile(next);
+      }
+    });
+  });
+  $('purevpnRegion').addEventListener('change', () => { updateFilters(); selection = ''; render(); });
+  $('purevpnCity').addEventListener('change', () => { selection = ''; render(); });
+  $('purevpnServices').addEventListener('change', () => { freshEvidence = null; render(); });
+  $('purevpnTestSelected').addEventListener('click', () => runTest('selected'));
+  $('purevpnTestFiltered').addEventListener('click', () => runTest('filtered'));
+  $('purevpnTestAll').addEventListener('click', () => runTest('all'));
+  $('purevpnApply').addEventListener('click', applySelected);
+  $('purevpnRefresh').addEventListener('click', loadCatalog);
+  $('purevpnRefresh').insertAdjacentHTML('beforebegin', '<button type="button" id="purevpnRefreshStatus">刷新狀態</button>');
+  $('purevpnRefreshStatus').addEventListener('click', async () => {
+    try { await loadStatus(); if (freshEvidence && Date.now() - freshEvidence.at >= evidenceTtlMs) freshEvidence = null; render(); }
+    catch (error) { setNotice('讀取測試狀態失敗', error.message || '請稍後重試。'); }
+  });
+  setProfile('ai');
+  loadCatalog();
+  const login = $('purevpnLogin');
+  const loginFrame = $('purevpnLoginFrame');
+  if (login && loginFrame) {
+    login.addEventListener('toggle', () => {
+      if (login.open && !loginFrame.hasAttribute('src')) loginFrame.src = loginFrame.dataset.src;
+    });
+    window.addEventListener('message', (event) => {
+      if (event.origin !== location.origin || event.source !== loginFrame.contentWindow) return;
+      const height = event.data?.purevpnPanelHeight;
+      if (Number.isInteger(height) && height > 0 && height < 2000) loginFrame.style.height = `${height}px`;
+    });
+    if (location.hash === '#split') document.addEventListener('DOMContentLoaded', () => {
+      document.querySelector('[data-tab="split"]')?.click();
+      login.open = true;
+    });
+  }
+  window.setInterval(() => {
+    if (!busy && ['testing', 'applying'].includes(report?.state)) loadStatus().catch(() => {});
+    const now = Date.now();
+    if (freshEvidence && (freshEvidence.at + evidenceTtlMs <= now || report?.results?.some((result) => {
+      const expires = result.tested_at * 1000 + evidenceTtlMs;
+      return expires > lastExpiryCheck && expires <= now;
+    }))) {
+      if (freshEvidence.at + evidenceTtlMs <= now) freshEvidence = null;
+      render();
+    }
+    lastExpiryCheck = now;
+  }, 3000);
+})();
+</script>

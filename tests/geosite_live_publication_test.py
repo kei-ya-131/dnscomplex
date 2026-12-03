@@ -1,5 +1,6 @@
 """Exercise the real staged geosite transaction with controlled build and service inputs."""
 from pathlib import Path
+import json
 import os
 import subprocess
 import tempfile
@@ -74,6 +75,87 @@ eval "$(declare -f geosite_update_transaction | sed 's|/opt/AdGuardHome/AdGuardH
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(proc.stdout.splitlines(), ["handoff-start", "drain-53", "restart AdGuardHome", "dns-ready", "handoff-finish", "refresh"])
         self.assertEqual((config, srs), ("new", "new"))
+
+    def test_standby_dns_returns_the_first_answer_while_retaining_measurement(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            standby = root / "standby"
+            standby.mkdir()
+            smartdns = root / "smartdns.conf"
+            original = (
+                "bind 127.0.0.1:6053 -group default\n"
+                "bind 127.0.0.1:6054 -group ai -nftset #4:inet#dnscomplex#ai4\n"
+                "bind 127.0.0.1:6055 -group cn -nftset #4:inet#dnscomplex#cn4\n"
+                "speed-check-mode ping,tcp:443\n"
+                "response-mode first-ping\n"
+            )
+            smartdns.write_text(original)
+            (root / "config.json").write_text(json.dumps({
+                "inbounds": [{"tag": "dns-in-udp"}, {"tag": "dns-in-tcp"}],
+                "route": {},
+                "dns": {"servers": [
+                    {"type": "udp", "server": "127.0.0.1", "server_port": port}
+                    for port in (6053, 6054, 6055)
+                ]},
+            }))
+            (root / "AdGuardHome.yaml").write_text("dns: {}\n")
+            handoff = SOURCE.split("\nstart_upgrade_dns_handoff() {", 1)[1]
+            embedded = handoff.split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+            for original_path, filename in (
+                ("/etc/smartdns/smartdns.conf", "smartdns.conf"),
+                ("/etc/sing-box/config.json", "config.json"),
+                ("/etc/AdGuardHome/AdGuardHome.yaml", "AdGuardHome.yaml"),
+            ):
+                embedded = embedded.replace(f'"{original_path}"', repr(str(root / filename)))
+            proc = subprocess.run(
+                ["python3", "-c", embedded, str(standby), "eth0", "routeros-policy",
+                 "6053", "6054", "6055"],
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(smartdns.read_text(), original)
+            standby_config = (standby / "smartdns.conf").read_text().splitlines()
+            self.assertEqual([line for line in standby_config if line.startswith("response-mode ")],
+                             ["response-mode fastest-response"])
+            self.assertIn("speed-check-mode ping,tcp:443", standby_config)
+            self.assertIn("bind 127.0.0.1:26054 -group ai -nftset #4:inet#dnscomplex#ai4", standby_config)
+            self.assertIn("bind 127.0.0.1:26055 -group cn -nftset #4:inet#dnscomplex#cn4", standby_config)
+
+    def test_geosite_handoff_waits_for_slow_udp_and_tcp(self):
+        # Run the real startup barrier, with the three backup SmartDNS groups
+        # ready and the two AdGuard transports opening at different times.
+        readiness_loop = "  for probe in "
+        handoff = SOURCE.split("\nstart_upgrade_dns_handoff() {", 1)[1]
+        startup = readiness_loop + handoff.split("\n" + readiness_loop, 1)[1].split("\n}", 1)[0]
+        helpers = SOURCE.split("\nupgrade_dns_answer_ready() {", 1)[1]
+        helpers = helpers.split("\nclear_upgrade_dns_udp()", 1)[0]
+        script = "\nupgrade_dns_answer_ready() {" + helpers + r'''
+upgrade_dns_answer_ready() {
+  case "$1:${3:-}" in
+    26053:example.com|26054:openai.com|26055:youku.com) return 0;;
+    15353:) ;;
+    *) echo "unexpected probe on port $1 for ${3:-default}" >&2; exit 3;;
+  esac
+  case "$2" in
+    +notcp) (( SECONDS >= 4 ));;
+    +tcp) (( SECONDS >= 5 ));;
+  esac
+}
+nft() {
+  (( SECONDS >= 5 )) || exit 2
+  echo standby-bound
+}
+start_upgrade_dns_handoff_guard() { :; }
+systemctl() { :; }
+flock() { :; }
+clear_upgrade_dns_udp() { :; }
+log() { :; }
+die() { echo "$*" >&2; exit 1; }
+SECONDS=0
+''' + startup.replace("/run/lock/dnscomplex-dns-handoff.lock", "/dev/null")
+        proc = subprocess.run(["bash", "-ec", script], text=True, capture_output=True, timeout=12)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.strip(), "standby-bound")
 
     def test_failed_dns_readiness_restores_both_files(self):
         proc, config, srs, _ = self.run_update(adguard_changed=True, fail=True)
