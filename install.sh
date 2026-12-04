@@ -30389,12 +30389,12 @@ validate_rendered_install() {
     /etc/systemd/system/dnscomplex-update.service
     /etc/systemd/system/dnscomplex-update.timer
     /etc/systemd/system/dnscomplex-web.service
-    /etc/systemd/system/dnscomplex-web-https.service
     /etc/systemd/system/xray-dnscomplex.service
   )
 
   log "preflight: validate rendered configuration before service changes"
   if [[ "$DNSCOMPLEX_WEB_TLS_MODE" == "managed" ]]; then
+    unit_files+=(/etc/systemd/system/dnscomplex-web-https.service)
     /usr/local/libexec/dnscomplex-web-caddy adapt --adapter caddyfile \
       --config /etc/dnscomplex/management.Caddyfile >/dev/null
   fi

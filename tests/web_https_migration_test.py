@@ -3,6 +3,7 @@
 from http.client import HTTPConnection
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import threading
@@ -70,6 +71,35 @@ class WebTransport(unittest.TestCase):
             self.assertIn(directive, content)
         unit = (emitted / 'etc/systemd/system/dnscomplex-web-https.service').read_text()
         self.assertIn('Environment=HOME=/var/lib/dnscomplex-web-tls', unit)
+
+    def test_preflight_requires_the_private_caddy_unit_only_in_managed_mode(self):
+        source = (ROOT / 'install.sh').read_text()
+        validation = re.search(r'(?ms)^validate_rendered_install\(\) \{\n.*?^\}', source).group()
+        validation = validation.replace('/usr/local/libexec/dnscomplex-web-caddy adapt', 'caddy_adapt')
+        validation = validation.replace('/opt/AdGuardHome/AdGuardHome --check-config', 'adguard_check')
+        fixture = r'''
+DRY_RUN=0
+DEPLOY_MODE=routeros-policy
+DNSCOMPLEX_WEB_TLS_MODE=$1
+log() { :; }
+caddy_adapt() { [[ "$DNSCOMPLEX_WEB_TLS_MODE" == managed ]]; }
+adguard_check() { :; }
+bash() { :; }
+python3() { if [[ "$1" == - ]]; then cat >/dev/null; fi; }
+validate_rendered_smartdns() { :; }
+sing-box() { :; }
+xray() { :; }
+nft() { :; }
+systemd-analyze() { printf '%s\n' "$@"; }
+'''
+        for mode in ('managed', 'external'):
+            with self.subTest(mode=mode):
+                result = subprocess.run(['bash', '-ec', fixture + validation + '\nvalidate_rendered_install',
+                                         'preflight', mode], text=True, capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                units = result.stdout.splitlines()
+                self.assertIn('/etc/systemd/system/dnscomplex-web.service', units)
+                self.assertEqual('/etc/systemd/system/dnscomplex-web-https.service' in units, mode == 'managed')
 
 
 if __name__ == '__main__':
