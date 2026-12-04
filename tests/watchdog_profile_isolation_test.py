@@ -50,9 +50,6 @@ printf '{"rc":%s,"global_closed":%s}\n' "$rc" "$closed"
     def test_local_probe_failure_does_not_close_both_profiles(self):
         self.assertEqual(self.watchdog(), {"rc": 1, "global_closed": False})
 
-    def test_watchdog_coalesces_with_route_startup(self):
-        self.assertEqual(self.watchdog(lock_rc="75"), {"rc": 0, "global_closed": False})
-
     def test_fatal_route_failure_still_closes_all(self):
         self.assertEqual(self.watchdog(route_rc="1"), {"rc": 1, "global_closed": True})
 
@@ -62,54 +59,130 @@ printf '{"rc":%s,"global_closed":%s}\n' "$rc" "$closed"
     def test_global_budget_failure_still_closes_all(self):
         self.assertEqual(self.watchdog(budget_fail="1"), {"rc": 1, "global_closed": True})
 
-    def test_watchdog_defers_locked_update_but_blocks_unresolved_recovery(self):
-        source = (ROOT / "install.sh").read_text()
-        helper = self.root / "usr/local/libexec/dnscomplex-operation"
-        helper.parent.mkdir(parents=True)
-        helper.write_text(source.split("<<'OPERATION_HELPER'\n", 1)[1]
-                          .split("\nOPERATION_HELPER", 1)[0] + "\n")
-        operations = self.root / "var/lib/dnscomplex-operations"
-        operations.mkdir(mode=0o700, parents=True)
-        operation = operations / ("e" * 32)
-        operation.mkdir(mode=0o700)
-        manifest = operation / "manifest.json"
-        lock_path = self.root / "maintenance.lock"
-        env = dict(os.environ, DNSCOMPLEX_FS_ROOT=str(self.root),
-                   DNSCOMPLEX_MAINTENANCE_LOCK=str(lock_path), MANAGER=str(self.manager))
-        script = r'''
-source "$MANAGER"
+    def test_watchdog_skips_a_live_writer_and_blocks_unresolved_recovery(self):
+        cases = (("1", "1", [0, False, False]), ("0", "1", [1, True, False]),
+                 ("0", "6", [0, True, False]), ("0", "0", [0, True, True]))
+        for command in ("watchdog", "health"):
+            for busy, gate_rc, expected in cases:
+                with self.subTest(command=command, busy=busy, gate_rc=gate_rc):
+                    result = self.run_shell(r'''
+FS_ROOT="$TEST_ROOT"
+RUN_DIR="$TEST_ROOT/run"
+MAINTENANCE_LOCK="$TEST_ROOT/maintenance.lock"
 need_root() { :; }
 load_config() { :; }
+watchdog_locked_cmd() { : >"$TEST_ROOT/ran"; }
+# Keep a real descriptor lock on hosts without the util-linux CLI.
 flock() {
-  python3 -c 'import fcntl,sys; fcntl.flock(int(sys.argv[1]),fcntl.LOCK_EX|fcntl.LOCK_NB)' "$2"
+  python3 -c 'import fcntl,sys; fcntl.flock(int(sys.argv[1]), fcntl.LOCK_EX | fcntl.LOCK_NB)' "$2" 2>/dev/null
 }
-watchdog_locked_cmd() { echo WATCHDOG_RAN; }
-main watchdog
-'''
-        def run():
-            return subprocess.run(["bash", "-c", script], env=env, text=True,
-                                  capture_output=True, timeout=5)
+mkdir -p "$TEST_ROOT/usr/local/libexec"
+cat >"$TEST_ROOT/usr/local/libexec/dnscomplex-operation" <<'PY'
+from pathlib import Path
+import os
+Path(os.environ['TEST_ROOT'], 'gate-checked').touch()
+raise SystemExit(int(os.environ['GATE_RC']))
+PY
+rm -f "$TEST_ROOT/gate-checked" "$TEST_ROOT/ran"
+if [[ "$BUSY" == 1 ]]; then
+  exec 7>"$MAINTENANCE_LOCK"
+  flock -n 7 || exit 2
+fi
+if (main "$TEST_COMMAND"); then rc=0; else rc=$?; fi
+python3 - "$rc" "$TEST_ROOT" <<'PY'
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[2])
+print(json.dumps([int(sys.argv[1]), (root/'gate-checked').exists(), (root/'ran').exists()]))
+PY
+''', TEST_COMMAND=command, BUSY=busy, GATE_RC=gate_rc)
+                    self.assertEqual(result, expected)
 
-        def phase(value):
-            manifest.write_text(json.dumps({"phase": value}))
-            manifest.chmod(0o600)
+    def boot_readiness(self, service_mode, unreachable):
+        return self.run_shell(r'''
+need_root() { :; }
+profile_uses_ipsec() { return 0; }
+profile_egress_gate_clear() { :; }
+wait_for_ipsec_underlay() { :; }
+wait_for_swanctl_vici() { :; }
+ipsec_child_ready() { [[ -e "$TEST_ROOT/$1" ]]; }
+run_swanctl_bounded() {
+  local budget=$1 action=$2 profile=${4:-}
+  [[ "$action" == --load-all ]] && return 0
+  printf '%s %s\n' "$profile" "$budget" >>"$TEST_ROOT/attempts"
+  [[ "$profile" != "$UNREACHABLE" ]] && touch "$TEST_ROOT/$profile"
+}
+if ipsec_ready_cmd; then rc=0; else rc=$?; fi
+python3 - "$rc" "$TEST_ROOT" <<'PY'
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[2])
+print(json.dumps(dict(rc=int(sys.argv[1]), attempts=(root/'attempts').read_text().splitlines())))
+PY
+''', DNSCOMPLEX_SERVICE_MODE=service_mode, UNREACHABLE=unreachable)
 
-        phase("applying")
-        with lock_path.open("w") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            busy = run()
-        self.assertEqual(busy.returncode, 0, busy.stderr)
-        self.assertIn("skipping watchdog", busy.stderr)
-        self.assertNotIn("WATCHDOG_RAN", busy.stdout)
-        phase("recovery-required")
-        pending = run()
-        self.assertNotEqual(pending.returncode, 0)
-        self.assertIn("unresolved operation", pending.stderr)
-        self.assertNotIn("WATCHDOG_RAN", pending.stdout)
-        phase("committed")
-        ready = run()
-        self.assertEqual(ready.returncode, 0, ready.stderr)
-        self.assertIn("WATCHDOG_RAN", ready.stdout)
+    def test_boot_tries_cn_when_ai_peer_is_unavailable(self):
+        result = self.boot_readiness("1", "ai")
+        self.assertEqual(result["rc"], 0)
+        self.assertEqual(result["attempts"], ["ai 15", "cn 15"])
+
+    def test_boot_finishes_when_cn_peer_is_unavailable(self):
+        result = self.boot_readiness("1", "cn")
+        self.assertEqual(result["rc"], 0)
+        self.assertEqual(result["attempts"], ["ai 15", "cn 15"])
+
+    def test_service_route_start_accepts_only_verified_closed_gates_when_xray_is_down(self):
+        cases = (("1", "1", 2), ("1", "0", 1), ("0", "1", 1))
+        for service_mode, closed, expected in cases:
+            with self.subTest(service_mode=service_mode, closed=closed):
+                result = self.run_shell(r'''
+AI_EGRESS_MODE=xray; CN_EGRESS_MODE=xray
+AI_MARK=769; CN_MARK=849
+AI_TABLE=301; CN_TABLE=351
+ip() { :; }
+systemctl() { return 1; }
+profile_dataplane_clear_evidence() { :; }
+profile_egress_gate_clear() { printf '%s\n' "$1" >>"$TEST_ROOT/gates"; }
+profile_egress_gate_verify_closed() { [[ "$VERIFIED_CLOSED" == 1 ]]; }
+profile_egress_gate_open() { : >"$TEST_ROOT/opened"; }
+rm -f "$TEST_ROOT/gates" "$TEST_ROOT/opened"
+if repair_policy_routes_if_needed; then rc=0; else rc=$?; fi
+python3 - "$rc" "$TEST_ROOT" <<'PY'
+from pathlib import Path
+import json, sys
+
+root = Path(sys.argv[2])
+print(json.dumps({'rc': int(sys.argv[1]), 'closed': (root/'gates').read_text().splitlines(),
+                  'opened': (root/'opened').exists()}))
+PY
+''', DNSCOMPLEX_SERVICE_MODE=service_mode, VERIFIED_CLOSED=closed)
+                self.assertEqual(result, {"rc": expected, "closed": ["ai", "cn"], "opened": False})
+
+    def test_explicit_readiness_still_fails_for_an_unavailable_peer(self):
+        result = self.boot_readiness("0", "ai")
+        self.assertEqual(result["rc"], 1)
+        self.assertEqual([line.split()[0] for line in result["attempts"]], ["ai"])
+
+    def test_boot_routing_accepts_only_verified_local_failure(self):
+        for service, route_rc, expected in (("1", "2", 0), ("1", "1", 1), ("0", "2", 1)):
+            with self.subTest(service=service, route_rc=route_rc):
+                result = self.run_shell(r'''
+need_root() { :; }
+HA_MODE=primary
+RUN_DIR=$TEST_ROOT
+flock() { :; }
+profile_egress_gate_clear() { :; }
+profile_dataplane_clear_evidence() { :; }
+ensure_policy_route_profile() { :; }
+sync_ipsec_nat() { :; }
+sync_singbox_ipsec_bind_addresses() { :; }
+watchdog_budget_start() { :; }
+repair_policy_routes_if_needed() { return "$ROUTE_RC"; }
+lan_alias_reconcile_cmd() { : >"$TEST_ROOT/aliases"; }
+if routes_cmd up; then rc=0; else rc=$?; fi
+if [[ -e "$TEST_ROOT/aliases" ]]; then aliases=true; else aliases=false; fi
+rm -f "$TEST_ROOT/aliases"
+printf '{"rc":%s,"aliases":%s}\n' "$rc" "$aliases"
+''', DNSCOMPLEX_SERVICE_MODE=service, ROUTE_RC=route_rc)
+                self.assertEqual(result, {"rc": expected, "aliases": expected == 0})
 
     def observe(self, *, payload=None, timeout="0", rule_ok="1", closed_ok="1", full_budget="1"):
         payload = payload or {"status": "fail", "profile": "cn", "phase": "connect",
@@ -187,12 +260,19 @@ printf '{"rc":%s,"closed":%s,"proof":%s}\n' "$rc" "$closed" "$proof"
         for cn_rc, expected in (("0", 0), ("1", 1), ("2", 2)):
             with self.subTest(cn_rc=cn_rc):
                 result = self.run_shell(r'''
-FS_ROOT="$TEST_ROOT"
 AI_MARK=769; CN_MARK=849; AI_TABLE=301; CN_TABLE=351
+FS_ROOT=$TEST_ROOT
+RUN_DIR=$TEST_ROOT/run
+mkdir -p "$FS_ROOT/etc/sing-box" "$RUN_DIR"
+cat >"$FS_ROOT/etc/sing-box/config.json" <<'JSON'
+{"outbounds":[{"tag":"ai-ipsec","type":"direct","bind_interface":"ipsec-ai","inet4_bind_address":"10.250.1.15"},{"tag":"cn-ipsec","type":"direct","bind_interface":"ipsec-cn","inet4_bind_address":"10.251.1.15"}]}
+JSON
 ip() { :; }
 profile_uses_ipsec() { return 0; }
 watchdog_capture() { echo synthetic-sa; }
-ipsec_profile_sa_ready() { IPSEC_STATE_READY_VIP=10.251.1.15; }
+ipsec_profile_sa_ready() {
+  case "$1" in ai) IPSEC_STATE_READY_VIP=10.250.1.15;; cn) IPSEC_STATE_READY_VIP=10.251.1.15;; esac
+}
 ipsec_policy_rule_present() { :; }
 ipsec_probe_policy_rule_present() { :; }
 ipsec_policy_route_matches() { :; }
@@ -208,96 +288,6 @@ if repair_policy_routes_if_needed; then rc=0; else rc=$?; fi
 printf '{"rc":%s}\n' "$rc"
 ''', CN_RC=cn_rc)
                 self.assertEqual(result["rc"], expected)
-
-    def test_child_rekey_is_not_treated_as_a_missing_tunnel(self):
-        result = self.run_shell(r'''
-RUN_DIR=$TEST_ROOT
-watchdog_capture() {
-    if [[ "$3" == --list-conns ]]; then
-        printf 'ai: IKEv2\ncn: IKEv2\n'
-        return
-    fi
-    cat <<'SAS'
-ai: #1, ESTABLISHED, IKEv2, 1100110011001100_i 2200220022002200_r*
-  local  'ai.test' @ 192.0.2.1[4500] [10.250.1.22]
-  ai: #2, reqid 2, REKEYING, TUNNEL, ESP:AES_CBC-256/HMAC_SHA2_256_128
-    in  a1234567,    100 bytes,     1 packets
-    out b2345678,    100 bytes,     1 packets
-    local  10.250.1.22/32
-    remote 0.0.0.0/0
-cn: #3, ESTABLISHED, IKEv2, 3300330033003300_i 4400440044004400_r*
-  local  'cn.test' @ 192.0.2.1[4500] [10.251.1.15]
-  cn: #4, reqid 1, INSTALLED, TUNNEL, ESP:AES_CBC-256/HMAC_SHA2_256_128
-SAS
-}
-ipsec_dynamic_bind() { return 1; }
-profile_egress_gate_clear() { touch "$TEST_ROOT/closed-$1"; }
-watchdog_run() { touch "$TEST_ROOT/initiated-${@: -1}"; }
-if repair_ipsec_children_if_needed; then rc=0; else rc=$?; fi
-printf '{"rc":%s}\n' "$rc"
-''')
-        self.assertEqual(result, {"rc": 0})
-        self.assertFalse((self.root / "initiated-ai").exists())
-        self.assertFalse((self.root / "closed-ai").exists())
-
-    def test_rekey_preserves_only_the_previously_verified_kernel_path(self):
-        for case in ("same_path", "single_proof", "missing_spi", "wrong_interface",
-                     "wrong_vip", "route_drift", "closed_gate", "staged"):
-            with self.subTest(case=case):
-                result = self.run_shell(r'''
-RUN_DIR=$TEST_ROOT
-AI_MARK=769; AI_TABLE=301; AI_XFRM_ID=301
-CN_MARK=849; CN_TABLE=351; CN_EGRESS_MODE=xray
-ip() { :; }
-nft() { :; }
-profile_uses_ipsec() { [[ "$1" == ai ]]; }
-profile_egress_gate_clear() { if [[ "$1" == ai ]]; then touch "$TEST_ROOT/gate-closed"; fi; }
-profile_egress_gate_is_open() { [[ "$1" == cn || "$CASE" != closed_gate ]]; }
-profile_egress_gate_open() { :; }
-systemctl() { :; }
-ipsec_dynamic_bind() { return 1; }
-ipsec_interface_is_up() { :; }
-ipsec_policy_rule_present() { :; }
-ipsec_policy_route_matches() { [[ "$CASE" != route_drift ]]; }
-ipsec_nat_profile_matches() { :; }
-ipsec_bind_profile_matches() { :; }
-ipsec_probe_vip_set_matches() { :; }
-sync_ipsec_probe_vip_profile() { :; }
-sync_ipsec_nat_profile() { :; }
-lan_alias_nat_state_status() { return 1; }
-WATCHDOG_DEADLINE_MS=1000
-watchdog_capture() {
-    if [[ "$2" == ip ]]; then
-        printf 'src 192.0.2.1 dst 192.0.2.2\n   proto esp spi 0xb2345678 reqid 2 mode tunnel\n   if_id 0x12d\n'
-        [[ "$CASE" != missing_spi ]] || return 0
-        id=0x12d; [[ "$CASE" != wrong_interface ]] || id=0x15f
-        printf 'src 192.0.2.2 dst 192.0.2.1\n   proto esp spi 0xa1234567 reqid 2 mode tunnel\n   if_id %s\n' "$id"
-    else
-        cat <<'SAS'
-ai: #1, ESTABLISHED, IKEv2
-  local  'ai.test' @ 192.0.2.1[4500] [10.250.1.22]
-  ai: #2, reqid 2, REKEYING, TUNNEL, ESP:AES_CBC-256/HMAC_SHA2_256_128
-    in  a1234567,    100 bytes,     1 packets
-    out b2345678,    100 bytes,     1 packets
-SAS
-    fi
-}
-vip=10.250.1.22; [[ "$CASE" != wrong_vip ]] || vip=10.250.1.23
-count=2; [[ "$CASE" != single_proof ]] || count=1
-printf '%s %064d %s\n' "$vip" 0 "$count" >"$RUN_DIR/profile-dataplane-ai.success"
-strict=$(ipsec_vip ai || true)
-alias=$(ipsec_vip ai keep-rekey || true)
-WATCHDOG_DEADLINE_MS=0
-mode=; [[ "$CASE" != staged ]] || mode=defer
-if repair_policy_routes_if_needed "$mode"; then rc=0; else rc=$?; fi
-closed=false; [[ ! -e "$TEST_ROOT/gate-closed" ]] || closed=true
-proof=false; [[ ! -s "$RUN_DIR/profile-dataplane-ai.success" ]] || proof=true
-rm -f "$TEST_ROOT/gate-closed"
-printf '{"rc":%s,"closed":%s,"proof":%s,"strict":"%s","alias":"%s"}\n' "$rc" "$closed" "$proof" "$strict" "$alias"
-''', CASE=case)
-                self.assertEqual(result, {"rc": 0, "closed": case != "same_path",
-                                          "proof": case == "same_path", "strict": "",
-                                          "alias": "10.250.1.22" if case in ("same_path", "staged") else ""})
 
     def test_successful_same_vip_rekey_keeps_an_already_open_gate(self):
         helper = self.root / "probe"
@@ -494,18 +484,13 @@ printf '{"first":%s,"second":%s}\n' "$first" "$second"
         self.assertFalse(result["first"]["gate_open"])
         self.assertEqual(result["first"]["proof"], "missing")
 
-    def test_ai_same_vip_rekey_retries_and_requires_two_new_proofs(self):
-        vip = "10.250.1.22"
+    def test_ai_identity_change_without_second_proof_keeps_gate_closed(self):
         result = self.observe_identity_switch(
-            profile="ai", snapshots=[f"new|{vip}|yes"] * 3, second_round=True)
-        self.assertEqual(result["first"]["rc"], 0)
+            profile="ai", snapshots=["new|10.250.1.22|yes"])
+        self.assertEqual(result["first"]["rc"], 1)
         self.assertEqual(result["first"]["probes"], 2)
-        self.assertEqual(result["first"]["closes"], 1)
-        self.assertEqual(result["first"]["proof"], f"{vip} new 1")
+        self.assertEqual(result["first"]["proof"], "missing")
         self.assertFalse(result["first"]["gate_open"])
-        self.assertEqual(result["second"]["rc"], 0)
-        self.assertEqual(result["second"]["proof"], f"{vip} new 2")
-        self.assertTrue(result["second"]["gate_open"])
 
     def test_gate_close_or_readback_failure_prevents_retry(self):
         vip = "10.251.1.15"
@@ -565,6 +550,161 @@ if ipsec_probe_output_rule_matches cn; then rc=0; else rc=$?; fi
 printf '{"rc":%s}\n' "$rc"
 ''', NFT_JSON=json.dumps({"nftables": rows}))
                 self.assertEqual(result["rc"], expected)
+
+    def test_watchdog_coalesces_with_route_startup(self):
+        self.assertEqual(self.watchdog(lock_rc="75"), {"rc": 0, "global_closed": False})
+
+    def test_watchdog_defers_locked_update_but_blocks_unresolved_recovery(self):
+        source = (ROOT / "install.sh").read_text()
+        helper = self.root / "usr/local/libexec/dnscomplex-operation"
+        helper.parent.mkdir(parents=True)
+        helper.write_text(source.split("<<'OPERATION_HELPER'\n", 1)[1]
+                          .split("\nOPERATION_HELPER", 1)[0] + "\n")
+        operations = self.root / "var/lib/dnscomplex-operations"
+        operations.mkdir(mode=0o700, parents=True)
+        operation = operations / ("e" * 32)
+        operation.mkdir(mode=0o700)
+        manifest = operation / "manifest.json"
+        lock_path = self.root / "maintenance.lock"
+        env = dict(os.environ, DNSCOMPLEX_FS_ROOT=str(self.root),
+                   DNSCOMPLEX_MAINTENANCE_LOCK=str(lock_path), MANAGER=str(self.manager))
+        script = r'''
+source "$MANAGER"
+need_root() { :; }
+load_config() { :; }
+flock() {
+  python3 -c 'import fcntl,sys; fcntl.flock(int(sys.argv[1]),fcntl.LOCK_EX|fcntl.LOCK_NB)' "$2"
+}
+watchdog_locked_cmd() { echo WATCHDOG_RAN; }
+main watchdog
+'''
+        def run():
+            return subprocess.run(["bash", "-c", script], env=env, text=True,
+                                  capture_output=True, timeout=5)
+
+        def phase(value):
+            manifest.write_text(json.dumps({"phase": value}))
+            manifest.chmod(0o600)
+
+        phase("applying")
+        with lock_path.open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            busy = run()
+        self.assertEqual(busy.returncode, 0, busy.stderr)
+        self.assertIn("skipping watchdog", busy.stderr)
+        self.assertNotIn("WATCHDOG_RAN", busy.stdout)
+        phase("recovery-required")
+        pending = run()
+        self.assertNotEqual(pending.returncode, 0)
+        self.assertIn("unresolved operation", pending.stderr)
+        self.assertNotIn("WATCHDOG_RAN", pending.stdout)
+        phase("committed")
+        ready = run()
+        self.assertEqual(ready.returncode, 0, ready.stderr)
+        self.assertIn("WATCHDOG_RAN", ready.stdout)
+
+    def test_child_rekey_is_not_treated_as_a_missing_tunnel(self):
+        result = self.run_shell(r'''
+RUN_DIR=$TEST_ROOT
+watchdog_capture() {
+    if [[ "$3" == --list-conns ]]; then
+        printf 'ai: IKEv2\ncn: IKEv2\n'
+        return
+    fi
+    cat <<'SAS'
+ai: #1, ESTABLISHED, IKEv2, 1100110011001100_i 2200220022002200_r*
+  local  'ai.test' @ 192.0.2.1[4500] [10.250.1.22]
+  ai: #2, reqid 2, REKEYING, TUNNEL, ESP:AES_CBC-256/HMAC_SHA2_256_128
+    in  a1234567,    100 bytes,     1 packets
+    out b2345678,    100 bytes,     1 packets
+    local  10.250.1.22/32
+    remote 0.0.0.0/0
+cn: #3, ESTABLISHED, IKEv2, 3300330033003300_i 4400440044004400_r*
+  local  'cn.test' @ 192.0.2.1[4500] [10.251.1.15]
+  cn: #4, reqid 1, INSTALLED, TUNNEL, ESP:AES_CBC-256/HMAC_SHA2_256_128
+SAS
+}
+ipsec_dynamic_bind() { return 1; }
+profile_egress_gate_clear() { touch "$TEST_ROOT/closed-$1"; }
+watchdog_run() { touch "$TEST_ROOT/initiated-${@: -1}"; }
+if repair_ipsec_children_if_needed; then rc=0; else rc=$?; fi
+printf '{"rc":%s}\n' "$rc"
+''')
+        self.assertEqual(result, {"rc": 0})
+        self.assertFalse((self.root / "initiated-ai").exists())
+        self.assertFalse((self.root / "closed-ai").exists())
+
+    def test_rekey_preserves_only_the_previously_verified_kernel_path(self):
+        for case in ("same_path", "single_proof", "missing_spi", "wrong_interface",
+                     "wrong_vip", "route_drift", "closed_gate", "staged"):
+            with self.subTest(case=case):
+                result = self.run_shell(r'''
+RUN_DIR=$TEST_ROOT
+AI_MARK=769; AI_TABLE=301; AI_XFRM_ID=301
+CN_MARK=849; CN_TABLE=351; CN_EGRESS_MODE=xray
+ip() { :; }
+nft() { :; }
+profile_uses_ipsec() { [[ "$1" == ai ]]; }
+profile_egress_gate_clear() { if [[ "$1" == ai ]]; then touch "$TEST_ROOT/gate-closed"; fi; }
+profile_egress_gate_is_open() { [[ "$1" == cn || "$CASE" != closed_gate ]]; }
+profile_egress_gate_open() { :; }
+systemctl() { :; }
+ipsec_dynamic_bind() { return 1; }
+ipsec_interface_is_up() { :; }
+ipsec_policy_rule_present() { :; }
+ipsec_policy_route_matches() { [[ "$CASE" != route_drift ]]; }
+ipsec_nat_profile_matches() { :; }
+ipsec_bind_profile_matches() { :; }
+ipsec_probe_vip_set_matches() { :; }
+sync_ipsec_probe_vip_profile() { :; }
+sync_ipsec_nat_profile() { :; }
+lan_alias_nat_state_status() { return 1; }
+WATCHDOG_DEADLINE_MS=1000
+watchdog_capture() {
+    if [[ "$2" == ip ]]; then
+        printf 'src 192.0.2.1 dst 192.0.2.2\n   proto esp spi 0xb2345678 reqid 2 mode tunnel\n   if_id 0x12d\n'
+        [[ "$CASE" != missing_spi ]] || return 0
+        id=0x12d; [[ "$CASE" != wrong_interface ]] || id=0x15f
+        printf 'src 192.0.2.2 dst 192.0.2.1\n   proto esp spi 0xa1234567 reqid 2 mode tunnel\n   if_id %s\n' "$id"
+    else
+        cat <<'SAS'
+ai: #1, ESTABLISHED, IKEv2
+  local  'ai.test' @ 192.0.2.1[4500] [10.250.1.22]
+  ai: #2, reqid 2, REKEYING, TUNNEL, ESP:AES_CBC-256/HMAC_SHA2_256_128
+    in  a1234567,    100 bytes,     1 packets
+    out b2345678,    100 bytes,     1 packets
+SAS
+    fi
+}
+vip=10.250.1.22; [[ "$CASE" != wrong_vip ]] || vip=10.250.1.23
+count=2; [[ "$CASE" != single_proof ]] || count=1
+printf '%s %064d %s\n' "$vip" 0 "$count" >"$RUN_DIR/profile-dataplane-ai.success"
+strict=$(ipsec_vip ai || true)
+alias=$(ipsec_vip ai keep-rekey || true)
+WATCHDOG_DEADLINE_MS=0
+mode=; [[ "$CASE" != staged ]] || mode=defer
+if repair_policy_routes_if_needed "$mode"; then rc=0; else rc=$?; fi
+closed=false; [[ ! -e "$TEST_ROOT/gate-closed" ]] || closed=true
+proof=false; [[ ! -s "$RUN_DIR/profile-dataplane-ai.success" ]] || proof=true
+rm -f "$TEST_ROOT/gate-closed"
+printf '{"rc":%s,"closed":%s,"proof":%s,"strict":"%s","alias":"%s"}\n' "$rc" "$closed" "$proof" "$strict" "$alias"
+''', CASE=case)
+                self.assertEqual(result, {"rc": 0, "closed": case != "same_path",
+                                          "proof": case == "same_path", "strict": "",
+                                          "alias": "10.250.1.22" if case in ("same_path", "staged") else ""})
+
+    def test_ai_same_vip_rekey_retries_and_requires_two_new_proofs(self):
+        vip = "10.250.1.22"
+        result = self.observe_identity_switch(
+            profile="ai", snapshots=[f"new|{vip}|yes"] * 3, second_round=True)
+        self.assertEqual(result["first"]["rc"], 0)
+        self.assertEqual(result["first"]["probes"], 2)
+        self.assertEqual(result["first"]["closes"], 1)
+        self.assertEqual(result["first"]["proof"], f"{vip} new 1")
+        self.assertFalse(result["first"]["gate_open"])
+        self.assertEqual(result["second"]["rc"], 0)
+        self.assertEqual(result["second"]["proof"], f"{vip} new 2")
+        self.assertTrue(result["second"]["gate_open"])
 
 
 if __name__ == "__main__":

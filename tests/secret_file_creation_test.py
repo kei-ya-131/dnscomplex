@@ -44,6 +44,58 @@ render_swanctl
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_credentials_round_trip_with_quotes_and_backslashes(self):
+        config = Path(__file__).resolve().parents[1] / 'examples/routeros-policy.config.env'
+        script = '''source "$1"
+CONFIG_PATH=$2; load_config
+AI_IPSEC_USERNAME=$3; AI_IPSEC_PASSWORD=$4
+save_runtime_config
+render_swanctl
+source "$DNSCOMPLEX_ROOT/etc/dnscomplex/config.env"
+resolve_config_secret_values "$DNSCOMPLEX_ROOT/etc/dnscomplex/secrets"
+[[ "$AI_IPSEC_USERNAME" == "$3" && "$AI_IPSEC_PASSWORD" == "$4" ]]
+'''
+        root = self.root / 'root'
+        result = subprocess.run(['bash', '-ec', script, '_', str(self.installer), str(config),
+                                 "fixture's-name", 'fixture"\\word\'one'],
+                                env=dict(os.environ, DNSCOMPLEX_ROOT=str(root)),
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        swanctl = (root / 'etc/swanctl/swanctl.conf').read_text()
+        self.assertIn('eap_id = "fixture\'s-name"', swanctl)
+        self.assertIn('secret = "fixture\\"\\\\word\'one"', swanctl)
+
+    def test_normal_configuration_export_masks_saved_credentials(self):
+        repo = Path(__file__).resolve().parents[1]
+        config = self.root / 'input.env'
+        config.write_text((repo / 'examples/routeros-policy.config.env').read_text() +
+                          "\nAI_IPSEC_PASSWORD='fixture-vpn-canary'\n"
+                          "DNSCOMPLEX_WEB_PASSWORD='fixture-web-canary'\n")
+        root = self.root / 'rendered'
+        subprocess.run(['bash', str(repo / 'install.sh'), '--dry-run', '--config', str(config)],
+                       env=dict(os.environ, DNSCOMPLEX_ROOT=str(root)), capture_output=True, check=True)
+        manager = root / 'usr/local/sbin/dnscomplex'
+
+        def export(*args):
+            return subprocess.run(['bash', str(manager), 'render-config', *args],
+                                  env=dict(os.environ, DNSCOMPLEX_FS_ROOT=str(root)),
+                                  capture_output=True, text=True)
+
+        normal = export()
+        self.assertEqual(normal.returncode, 0, normal.stderr)
+        self.assertIn('DEPLOY_MODE=', normal.stdout)
+        self.assertNotIn('fixture-vpn-canary', normal.stdout)
+        self.assertNotIn('fixture-web-canary', normal.stdout)
+        self.assertEqual(normal.stdout, export('--redacted').stdout)
+        raw = export('--raw')
+        if os.geteuid() == 0:
+            self.assertEqual(raw.returncode, 0, raw.stderr)
+            self.assertIn('secret://AI_IPSEC_PASSWORD/', raw.stdout)
+            self.assertNotIn('fixture-vpn-canary', raw.stdout)
+        else:
+            self.assertNotEqual(raw.returncode, 0)
+            self.assertNotIn('fixture-vpn-canary', raw.stdout)
+
     def xray(self):
         path = self.root / 'xray.py'
         marker = "/usr/local/lib/dnscomplex-xray/render.py <<'PY'\n"

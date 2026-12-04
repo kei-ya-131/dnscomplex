@@ -213,6 +213,7 @@ update_geosite_candidate_cmd() { printf candidate >"$GEO_DIR/compiled.srs"; retu
         web=SOURCE.split("write_file /usr/local/lib/dnscomplex-web/app.py <<'PY'\n",1)[1].split('\nPY\n',1)[0]
         path=self.root/'web.py'; path.write_text(web)
         candidate=types.ModuleType('candidate'); candidate.ALLOWED_KEYS=(); candidate.parse_env_file=lambda *args:{}
+        candidate.load_effective_config=lambda *args:{}
         previous=sys.modules.get('candidate'); sys.modules['candidate']=candidate
         spec=importlib.util.spec_from_file_location('mutation_web',path); m=importlib.util.module_from_spec(spec)
         try: spec.loader.exec_module(m)
@@ -224,6 +225,8 @@ update_geosite_candidate_cmd() { printf candidate >"$GEO_DIR/compiled.srs"; retu
         original=m.subprocess.run; self.addCleanup(setattr,m.subprocess,'run',original)
         m.subprocess.run=lambda *args,**kwargs: Reply()
         h=object.__new__(m.Handler); h.path='/api/action'; h.require_auth=lambda:True
+        h.headers=m.Handler.MessageClass()
+        h.auth_user={'username':'fixture-admin','role':'admin','profiles':[]}
         h.read_json=lambda:dict(action='set-socks',listen='127.0.0.1',port=1080)
         replies=[]; h.send_json=lambda data,status=200:replies.append((status,data)); h.do_POST()
         self.assertEqual(replies[0][0],409); self.assertEqual(replies[0][1]['error_code'],'BUSY'); self.assertNotIn('private',str(replies))

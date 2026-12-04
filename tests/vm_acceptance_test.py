@@ -42,7 +42,8 @@ class VmAcceptanceTest(unittest.TestCase):
 
     def test_operation_proof_must_be_prepared_then_verified_rollback(self):
         before = {'id': 'a'*32, 'action': 'set-update-time', 'phase': 'prepared',
-                  'candidate_sha256': 'c'*64, 'rollback_state': 'not-started'}
+                  'candidate_sha256': 'c'*64, 'rollback_state': 'not-started',
+                  'snapshots': {'/etc/dnscomplex/config.env': 'f'*64}}
         record = self.record('operation-interruption', before)
         after = dict(before, phase='rolled-back', rollback_state='verified')
         self.mod.check_resume(record, self.identity, 'new-boot', 1001, after)
@@ -53,6 +54,48 @@ class VmAcceptanceTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.record('operation-interruption')
 
+    def test_directory_snapshot_covers_restored_config_but_not_external_paths(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            snapshot = root/'dnscomplex'
+            snapshot.mkdir()
+            config = snapshot/'config.env'
+            config.write_text('04:20')
+            unrelated = root/'dnscomplex-other.conf'
+            unrelated.write_text('unchanged')
+            link = snapshot/'external.conf'
+            link.symlink_to(unrelated)
+            operation = {'snapshots': {str(snapshot): self.mod.tree_sha(snapshot)}}
+
+            def identity():
+                files = {str(path): self.mod.sha(path) for path in (config, unrelated, link)}
+                return self.mod.normalized_identity(dict(self.identity, files=files), operation)
+
+            config.write_text('05:10')
+            pending_identity = identity()
+            config.write_text('04:20')
+            self.assertEqual(pending_identity, identity())
+            self.assertEqual(set(pending_identity['files']), {str(unrelated), str(link)})
+            unrelated.write_text('unexpected change outside snapshot')
+            self.assertNotEqual(pending_identity, identity())
+
+    def test_apply_window_requires_real_uncommitted_operation_and_restores_same_candidate(self):
+        before = {'id': 'd'*32, 'action': 'set-update-time', 'phase': 'applying',
+                  'candidate_sha256': 'e'*64, 'rollback_state': 'not-started',
+                  'snapshots': {'/etc/dnscomplex/config.env': 'f'*64}}
+        record = self.record('operation-interruption', before)
+        after = dict(before, phase='rolled-back', rollback_state='verified')
+        self.mod.check_resume(record, self.identity, 'new-boot', 1001, after)
+        for changes in ({'candidate_sha256': 'f'*64}, {'id': 'c'*32},
+                        {'phase': 'committed'}, {'rollback_state': 'failed'}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                self.mod.check_resume(record, self.identity, 'new-boot', 1001, dict(after, **changes))
+        for changes in ({'phase': 'committed'}, {'rollback_state': 'running'},
+                        {'candidate_sha256': 'invalid'}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                self.mod.new_record('operation-interruption', self.identity, 'old-boot', 1000, 300,
+                                    dict(before, **changes))
+
     def test_component_rollback_requires_new_failure_log_and_exact_binaries(self):
         before = self.record('component-rollback')
         with self.assertRaises(ValueError):
@@ -62,6 +105,21 @@ class VmAcceptanceTest(unittest.TestCase):
                                  'starting application rollback\napplication rollback completed\nsoftware component update failed and application changes were rolled back')
         with self.assertRaises(ValueError):
             self.mod.check_update_log(before, 'old-hash', 'new-hash', 'software update completed')
+
+    def test_recovered_file_readback_is_bound_to_this_boot_record_and_snapshot(self):
+        operation = {'id': 'a'*32, 'action': 'set-update-time', 'phase': 'applying',
+                     'candidate_sha256': 'b'*64, 'rollback_state': 'not-started',
+                     'snapshots': {'/opt/AdGuardHome': 'c'*64}}
+        record = self.record('operation-interruption', operation)
+        receipt = {'record_sha256': 'd'*64, 'boot_id': 'new-boot', 'operation_id': operation['id'],
+                   'candidate_sha256': operation['candidate_sha256'], 'snapshots': operation['snapshots'],
+                   'verified_at': 1010}
+        self.mod.check_recovery_capture(record, 'd'*64, 'new-boot', 1020, receipt)
+        for change in ({'boot_id': 'old-boot'}, {'record_sha256': 'e'*64}, {'operation_id': 'e'*32},
+                       {'candidate_sha256': 'e'*64}, {'snapshots': {}}, {'verified_at': 1021},
+                       {'verified_at': 999}, {'verified_at': 1300}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.mod.check_recovery_capture(record, 'd'*64, 'new-boot', 1020, dict(receipt, **change))
 
     def test_evidence_is_exclusive_private_and_replay_rejected(self):
         with tempfile.TemporaryDirectory() as td:

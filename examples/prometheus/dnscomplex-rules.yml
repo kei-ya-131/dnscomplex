@@ -1,0 +1,129 @@
+groups:
+  - name: dnscomplex
+    rules:
+      # Existing dnscomplex metric alerts retained from the installer rule set.
+      - alert: DnscomplexConntrackHigh
+        expr: dnscomplex_conntrack_usage_ratio > 0.70
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: dnscomplex conntrack usage is high
+      - alert: DnscomplexConntrackCritical
+        expr: dnscomplex_conntrack_usage_ratio > 0.85
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: dnscomplex conntrack usage is critical
+      - alert: DnscomplexDnsLatencyHigh
+        expr: dnscomplex_dns_latency_p95_ms > 500
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: dnscomplex DNS p95 latency is high
+      - alert: DnscomplexDnsSuccessLow
+        expr: dnscomplex_dns_success_ratio < 0.98
+        for: 3m
+        labels:
+          severity: critical
+        annotations:
+          summary: dnscomplex DNS synthetic success ratio is low
+      - alert: DnscomplexNftsetStale
+        expr: dnscomplex_nftset_age_seconds > 7200
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: dnscomplex AI/CN nftset refresh is stale
+      - alert: DnscomplexHealthUnhealthy
+        expr: dnscomplex_health_status >= 2
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: dnscomplex health is unhealthy
+      - alert: DnscomplexDefaultIpv6Broken
+        expr: dnscomplex_ipv6_connection_ratio == 0
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: dnscomplex has no observed IPv6 default traffic
+      - alert: DnscomplexIpsecDown
+        expr: dnscomplex_ipsec_up == 0
+        for: 3m
+        labels:
+          severity: critical
+        annotations:
+          summary: dnscomplex IPsec tunnel is down
+      - alert: DnscomplexAdGuardCacheEnabled
+        expr: dnscomplex_adguard_cache_enabled > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: AdGuard DNS cache is enabled; SmartDNS should be the cache authority
+
+      # The scraper is configured for loopback only. A failed/503 exporter scrape
+      # is surfaced by Prometheus' built-in up metric.
+      - alert: DnscomplexExporterUnavailable
+        expr: up{job="dnscomplex"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: dnscomplex metrics exporter is unavailable
+      - alert: DnscomplexGatewayNotReady
+        expr: dnscomplex_gateway_ready == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: dnscomplex gateway is not ready
+      - alert: DnscomplexGatewayReadinessMissing
+        expr: up{job="dnscomplex"} == 1 unless on(job) dnscomplex_gateway_ready
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: dnscomplex gateway readiness metric is missing
+      - alert: DnscomplexProfileHealthWarning
+        expr: dnscomplex_profile_health_status{profile=~"ai|cn|default"} == 1
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: dnscomplex profile health needs attention
+      - alert: DnscomplexProfileHealthFailed
+        expr: dnscomplex_profile_health_status{profile=~"ai|cn|default"} == 2
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: dnscomplex profile health check failed
+      - alert: DnscomplexProfileHealthUnknown
+        expr: dnscomplex_profile_health_status{profile=~"ai|cn|default"} == 3
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: dnscomplex profile health evidence is unknown
+      - alert: DnscomplexProfileHealthStale
+        expr: dnscomplex_profile_health_age_seconds{profile=~"ai|cn|default"} > 300
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: dnscomplex profile health sample is stale
+      - alert: DnscomplexProfileHealthMissing
+        expr: |
+          absent(dnscomplex_profile_health_status{profile="ai"})
+          or absent(dnscomplex_profile_health_status{profile="cn"})
+          or absent(dnscomplex_profile_health_status{profile="default"})
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: dnscomplex profile health metric is missing

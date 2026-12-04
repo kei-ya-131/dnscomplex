@@ -208,22 +208,37 @@ if set_ipsec_cmd ai new-user new-secret; then exit 0; else exit $?; fi
         result=self.run_shell('if fix_cmd --strict; then exit 0; else exit $?; fi')
         self.assertEqual(result.returncode,41,result.stderr)
         self.assertFalse(self.events.exists())
-    def test_legacy_repair_child_commands_keep_manager_identity_in_fresh_source(self):
+    def test_full_repair_joins_one_routing_start_before_verifying_socks(self):
         manager=MANAGER.replace('if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then\n  main "$@"\nfi','')
         manager+=r'''
-config_schema_keys() { :; }; load_config() { DEPLOY_MODE=vlan-gateway; }
+config_schema_keys() { :; }
+load_config() { DEPLOY_MODE=vlan-gateway; SINGBOX_SOCKS_LISTEN=127.0.0.1; SINGBOX_SOCKS_PORT=1080; }
 migrate_config_cmd() { :; };
 apply_runtime_network_settings() { :; }; render_xray_config_cmd() { :; }
-write_singbox_egress_cmd() { :; }; write_nftables_runtime_cmd() { :; }
-render_adguard_runtime() { :; }; write_update_timer_cmd() { :; }; systemctl() { :; }
+write_singbox_egress_cmd() { :; }
+write_nftables_runtime_cmd() { printf 'nft-stage:%s\n' "${1:-}" >>"$EVENTS"; }
+render_adguard_runtime() { :; }; write_update_timer_cmd() { :; }
+systemctl() {
+  if [[ "$1" == restart && "${!#}" == dnscomplex-routing ]]; then
+    printf 'unexpected-routing-restart\n' >>"$EVENTS"
+  fi
+  case "$1:${2:-}" in
+    stop:dnscomplex-routing.service) printf 'routing-stop\n' >>"$EVENTS" ;;
+    start:dnscomplex-routing.service) printf 'routing-start\n' >>"$EVENTS" ;;
+    restart:systemd-networkd) printf 'network-nft-start:%s\n' "${!#}" >>"$EVENTS" ;;
+  esac
+}
 restart_ipsec_service() { :; }; restart_dns_stack() { :; }; test_cmd() { :; }
+socks_runtime_ready_cmd() { [[ "$1:$2" == 127.0.0.1:1080 ]] && printf 'socks-ready\n' >>"$EVENTS"; }
 main() { printf '%s\n' "$1" >>"$EVENTS"; }
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main "$@"; fi
 '''
         self.manager.write_text(manager); self.manager.chmod(0o700)
         result=self.run_shell('if fix_cmd --strict; then exit 0; else exit $?; fi')
         self.assertEqual(result.returncode,0,result.stderr)
-        self.assertEqual(self.events.read_text().splitlines(),['ipsec-ready','routes'])
+        self.assertEqual(self.events.read_text().splitlines(),
+                         ['routing-stop', 'nft-stage:--defer-restart', 'network-nft-start:nftables',
+                          'ipsec-ready', 'routing-start', 'socks-ready'])
     def test_monitoring_warning_handoff_is_private_and_fixed(self):
         oid='a'*32; directory=self.root/'var/lib/dnscomplex-operations'/oid
         directory.mkdir(parents=True,mode=0o700)

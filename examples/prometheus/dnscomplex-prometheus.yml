@@ -1,0 +1,21 @@
+# Set DNSCOMPLEX_METRICS_LISTEN=127.0.0.1 and port 9108 in dnscomplex config.
+# Start Prometheus with --web.listen-address=127.0.0.1:9090 and Alertmanager
+# with --web.listen-address=127.0.0.1:9093 to keep their UIs on loopback too.
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - dnscomplex-rules.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets:
+            - 127.0.0.1:9093
+
+scrape_configs:
+  - job_name: dnscomplex
+    static_configs:
+      - targets:
+          - 127.0.0.1:9108

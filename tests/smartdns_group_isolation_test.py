@@ -33,6 +33,15 @@ def upstream_line(upstream, group):
 
 
 class GroupIsolationTest(unittest.TestCase):
+    def test_builtin_cloudflare_doh_can_bootstrap_without_dot(self):
+        for group in ('default', 'ai'):
+            with self.subTest(group=group):
+                rendered = upstream_line('https://cloudflare-dns.com/dns-query', group).split()
+                self.assertEqual(rendered[1], 'https://cloudflare-dns.com/dns-query')
+                self.assertIn('-host-ip', rendered)
+                self.assertEqual(rendered[rendered.index('-host-ip') + 1], '104.16.248.249')
+        self.assertNotIn('-host-ip', upstream_line('https://dns.example/dns-query', 'default'))
+
     def test_profile_upstreams_are_excluded_for_every_transport(self):
         for upstream in ("1.1.1.1", "tcp://1.1.1.1", "tls://dns.example",
                          "https://dns.example/dns-query", "h3://dns.example",

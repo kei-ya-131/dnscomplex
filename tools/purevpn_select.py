@@ -24,6 +24,8 @@ HOST = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.(?:ptoserver\.com|poin
 FRESH = 600
 NODE_BUDGET = 70
 REPORT_LIMIT = 2 * 1024 * 1024
+JOB_RETENTION = 7 * 24 * 60 * 60
+JOB_LIMIT = 64
 
 
 class Reject(Exception):
@@ -74,7 +76,11 @@ def save(path, value):
 def load_config():
     sys.path.insert(0, '/usr/local/lib/dnscomplex-config')
     from candidate import ALLOWED_KEYS, parse_env_file
-    return parse_env_file(str(CONFIG), ALLOWED_KEYS)
+    values = parse_env_file(str(CONFIG), ALLOWED_KEYS)
+    if any(str(value).startswith('secret://') for value in values.values()):
+        from secret_store import resolve_config
+        return resolve_config(values, CONFIG.parent / 'secrets')
+    return values
 
 
 def fingerprint(profile, cfg):
@@ -110,24 +116,195 @@ def state_path(profile):
     return ROOT / (profile + '.json')
 
 
+def job_path(job_id, profile):
+    if not valid_job_id(job_id) or profile not in PROFILES:
+        raise Reject('背景工作編號不正確。')
+    base = ROOT / 'jobs'
+    directory = base / job_id
+    for path in (ROOT, base, directory):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISDIR(info.st_mode):
+            raise Reject('背景工作路徑不正確。')
+    return directory / (profile + '.json')
+
+
+def valid_job_id(value):
+    return isinstance(value, str) and re.fullmatch(r'[0-9a-f]{32}', value) is not None
+
+
+def save_job(job):
+    if not isinstance(job, dict) or not valid_job_id(job.get('id')):
+        raise Reject('背景工作編號不正確。')
+    job = {**job, 'created_at': job.get('created_at', time.time())}
+    try:
+        ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not stat.S_ISDIR(ROOT.lstat().st_mode):
+            raise Reject('背景工作路徑不正確。')
+        base = ROOT / 'jobs'
+        base.mkdir(mode=0o700, exist_ok=True)
+        if not stat.S_ISDIR(base.lstat().st_mode):
+            raise Reject('背景工作路徑不正確。')
+    except OSError:
+        raise Reject('背景工作路徑不正確。') from None
+    directory = base / job['id']
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not stat.S_ISDIR(directory.lstat().st_mode):
+        raise Reject('背景工作路徑不正確。')
+    save(directory / 'job.json', job)
+    save(ROOT / 'job.json', job)
+    prune_jobs(protected=(job['id'],))
+
+
+def prune_jobs(now=None, protected=()):
+    """Keep at most 64 recent job snapshots; never delete a known active job."""
+    now = time.time() if now is None else now
+    base = ROOT / 'jobs'
+    try:
+        base_info = base.lstat()
+    except FileNotFoundError:
+        return []
+    except OSError:
+        return []
+    if not stat.S_ISDIR(base_info.st_mode):
+        return []
+    protected = {job_id for job_id in protected if valid_job_id(job_id)}
+    try:
+        active = job_active()
+    except (OSError, subprocess.SubprocessError):
+        # If activity cannot be determined, retain snapshots for a later cleanup.
+        return []
+    if active:
+        try:
+            current = read_json(ROOT / 'job.json', REPORT_LIMIT)
+        except (OSError, ValueError, TypeError):
+            return []
+        active_id = current.get('id') if isinstance(current, dict) else None
+        if not valid_job_id(active_id):
+            return []
+        protected.add(active_id)
+
+    entries = []
+    try:
+        children = list(base.iterdir())
+    except OSError:
+        return []
+    for child in children:
+        if not valid_job_id(child.name):
+            continue
+        try:
+            info = child.lstat()
+            if not stat.S_ISDIR(info.st_mode):
+                continue
+            metadata = read_json(child / 'job.json', REPORT_LIMIT)
+            created_at = metadata.get('created_at') if isinstance(metadata, dict) else None
+            if not isinstance(created_at, (int, float)) or not 0 <= created_at <= now + 300:
+                created_at = info.st_mtime
+        except (OSError, ValueError, TypeError):
+            try:
+                created_at = child.lstat().st_mtime
+            except OSError:
+                continue
+        entries.append((child.name, float(created_at)))
+
+    removed = []
+    retained = []
+    for job_id, created_at in entries:
+        if now - created_at > JOB_RETENTION and job_id not in protected:
+            try:
+                shutil.rmtree(base / job_id)
+                removed.append(job_id)
+            except OSError:
+                retained.append((job_id, created_at))
+        else:
+            retained.append((job_id, created_at))
+
+    protected_entries = [entry for entry in retained if entry[0] in protected]
+    ordinary = sorted((entry for entry in retained if entry[0] not in protected),
+                      key=lambda entry: (entry[1], entry[0]), reverse=True)
+    keep_count = max(JOB_LIMIT - len(protected_entries), 0)
+    keep = {entry[0] for entry in protected_entries + ordinary[:keep_count]}
+    for job_id, _created_at in retained:
+        if job_id not in keep:
+            try:
+                shutil.rmtree(base / job_id)
+                removed.append(job_id)
+            except OSError:
+                pass
+    return sorted(removed)
+
+
+def save_report(profile, value):
+    save(state_path(profile), value)
+    if value.get('job_id'):
+        path = job_path(value['job_id'], profile)
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        save(path, value)
+
+
 def idle():
     return {'state': 'idle', 'results': [], 'recommended': None, 'services': [], 'message': ''}
 
 
-def status(profile, public=True):
+def status(profile, public=True, job_id=None):
     try:
-        value = read_json(state_path(profile), REPORT_LIMIT)
+        value = read_json(job_path(job_id, profile) if job_id else state_path(profile), REPORT_LIMIT)
     except FileNotFoundError:
         value = idle()
     if not public:
         return value
-    allowed = ('state', 'results', 'recommended', 'services', 'message', 'tested_at', 'completed', 'total')
+    allowed = ('state', 'results', 'recommended', 'services', 'message', 'tested_at', 'completed', 'total',
+               'job_id', 'current_profile', 'current_hostname', 'estimate_seconds')
     result = {key: value[key] for key in allowed if key in value}
+    now = time.time()
+    if 'results' in value:
+        results = []
+        for item in value['results']:
+            tested_at = item.get('tested_at', value.get('tested_at', 0))
+            fresh = isinstance(tested_at, (int, float)) and 0 <= now - tested_at <= FRESH
+            results.append({**item, 'fresh': fresh,
+                            'expires_at': tested_at + FRESH if isinstance(tested_at, (int, float)) else None})
+        result['results'] = results
+        eligible = [item for item in results if item.get('passed') is True and item['fresh'] and
+                    (profile != 'cn' or item.get('country') == 'CN')]
+        result['recommended'] = eligible[0]['hostname'] if eligible else None
     if value.get('state') == 'ready' and time.time() - value.get('tested_at', 0) > FRESH:
-        result.update(state='idle', recommended=None, message='實測結果已過期，請重新實測。')
+        result.update(message='部分或全部實測結果已過期，請重測欲套用的節點。')
     if (ROOT / 'recovery').exists() and value.get('state') not in ('applying',):
         result.update(state='recovery-required', recommended=None, message='有未確認的套用回復，暫停新操作。')
     return result
+
+
+def rank_results(profile, candidates, results, services, now=None):
+    """Order candidates by region policy, fresh evidence, service stability and latency."""
+    now = time.time() if now is None else now
+    by_host = {item.get('hostname'): item for item in results}
+    allowed = PROFILES[profile]
+
+    def key(candidate):
+        result = by_host.get(candidate['hostname'], {})
+        policy_ok = result.get('country') in allowed
+        tested_at = result.get('tested_at', 0)
+        fresh = 0 <= now - tested_at <= FRESH
+        attempts = result.get('attempts') or []
+        relevant = [item for item in attempts if not services or item.get('service') in services]
+        successes = result.get('successes') or []
+        rate = len([item for item in successes if not services or item in services]) / max(len(relevant), 1)
+        latency = result.get('latency_ms') if isinstance(result.get('latency_ms'), (int, float)) else float('inf')
+        return (not policy_ok, not (result.get('passed') is True and fresh), not fresh, -rate,
+                latency, candidate.get('city', ''), candidate['hostname'])
+
+    ranked = []
+    for candidate in sorted(candidates, key=key):
+        result = by_host.get(candidate['hostname'], {})
+        tested_at = result.get('tested_at', 0)
+        ranked.append({**candidate, 'fresh': bool(result) and 0 <= now - tested_at <= FRESH,
+                       'service_rate': len(result.get('successes', [])) / max(len(result.get('attempts', [])), 1) if result else None,
+                       'latency_ms': result.get('latency_ms'),
+                       'passed': result.get('passed') is True and result.get('country') in allowed})
+    return ranked
 
 
 def job_active():
@@ -209,13 +386,15 @@ def admit(action, raw):
         runs = job.get('runs', [])
         total = sum(len(run['hostnames']) for run in runs)
         targets = [run['profile'] for run in runs] if action == 'test' else [profile]
+        job['estimate_seconds'] = total * (NODE_BUDGET + 15) if runs else 480
+        save_job(job)
         if action == 'test':
             for run in runs:
-                save(state_path(run['profile']), {**idle(), 'state': 'testing', 'services': run['services'],
-                                                 'completed': 0, 'total': total, 'message': '等候實測。'})
+                save_report(run['profile'], {**idle(), 'job_id': job['id'], 'state': 'testing', 'services': run['services'],
+                                             'completed': 0, 'total': total, 'estimate_seconds': job['estimate_seconds'],
+                                             'message': '等待背景實測。'})
         else:
-            save(state_path(profile), {**job['evidence'], 'state': 'applying', 'message': ''})
-        save(ROOT / 'job.json', job)
+            save_report(profile, {**job['evidence'], 'job_id': job['id'], 'state': 'applying', 'message': '背景套用工作已啟動。'})
         path = str(Path(__file__).resolve())
         try:
             subprocess.run(['/usr/bin/systemd-run', '--quiet', '--collect', '--no-block', '--unit=' + UNIT,
@@ -226,9 +405,10 @@ def admit(action, raw):
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except (OSError, subprocess.SubprocessError):
             for target in targets:
-                save(state_path(target), {**idle(), 'state': 'failed', 'message': '無法啟動背景工作。'})
+                save_report(target, {**idle(), 'job_id': job['id'], 'state': 'failed', 'message': '無法啟動背景工作。'})
             raise Reject('暫時無法啟動背景工作。') from None
-    return {'state': 'accepted', 'total': total} if action == 'test' else {'state': 'accepted'}
+    return {'state': 'accepted', 'job_id': job['id'], 'total': total,
+            'estimate_seconds': job['estimate_seconds']} if action == 'test' else {'state': 'accepted', 'job_id': job['id']}
 
 
 def continuous_ike(before, after, started):
@@ -265,6 +445,11 @@ def test_nodes(job):
         if run['proof'] != fingerprint(profile, cfg):
             raise Reject('分流設定已變更，請再實測。')
         for host in run['hostnames']:
+            for target, report in reports.items():
+                save_report(target, {**report, 'job_id': job['id'], 'completed': completed, 'total': total,
+                                     'current_profile': profile, 'current_hostname': host,
+                                     'estimate_seconds': max(total - completed, 0) * (NODE_BUDGET + 15),
+                                     'message': f'正在測試 {profile.upper()} · {host}；已完成 {completed}／{total} 個節點。'})
             started = time.time()
             before = read_active_profiles()
             result = probe(host, profile, run['services'], cfg[f'{profile.upper()}_IPSEC_USERNAME'],
@@ -277,8 +462,10 @@ def test_nodes(job):
             reports[profile]['results'].append(result)
             completed += 1
             for target, report in reports.items():
-                save(state_path(target), {**report, 'completed': completed, 'total': total,
-                                          'message': f'已完成 {completed}／{total} 個節點。'})
+                save_report(target, {**report, 'job_id': job['id'], 'completed': completed, 'total': total,
+                                     'current_profile': profile, 'current_hostname': host,
+                                     'estimate_seconds': max(total - completed, 0) * (NODE_BUDGET + 15),
+                                     'message': f'已完成 {completed}／{total} 個節點；目前處理 {profile.upper()} · {host}。'})
     now = time.time()
     for run in runs:
         report = reports[run['profile']]
@@ -286,7 +473,7 @@ def test_nodes(job):
                         key=lambda r: (-len(r['successes']) / max(len(r['attempts']), 1), r['latency_ms'], r['hostname']))
         message = '已完成實測。' if passed else ('合格結果已過期，請重測欲套用的節點。' if any(r['passed'] for r in report['results'])
                                            else '沒有合格節點，保留目前設定。')
-        save(state_path(run['profile']), {**report, 'state': 'ready', 'completed': completed, 'total': total,
+        save_report(run['profile'], {**report, 'job_id': job['id'], 'state': 'ready', 'completed': completed, 'total': total,
                                          'tested_at': now, 'proof': run['proof'], 'message': message,
                                          'recommended': passed[0]['hostname'] if passed else None})
 
@@ -311,7 +498,7 @@ def work(job):
             value = {**previous, **{key: result[key] for key in ('state', 'message')}, 'recommended': None}
         else:
             value = result
-        save(state_path(target), value)
+            save_report(target, {**value, 'job_id': job['id']})
 
 
 def main():
@@ -328,7 +515,7 @@ def main():
         else:
             if (ROOT / 'recovery').is_dir():
                 from purevpn_apply import recover
-                save(state_path(job['profile']), recover(job))
+                save_report(job['profile'], {**recover(job), 'job_id': job['id']})
             else:
                 for target in [run['profile'] for run in job.get('runs', [])] or [job['profile']]:
                     report = status(target, public=False)
@@ -339,7 +526,7 @@ def main():
         if command == 'catalog':
             response = catalog()
         elif command == 'status':
-            response = status(sys.argv[2])
+            response = status(sys.argv[2], job_id=sys.argv[3] if len(sys.argv) > 3 else None)
         elif command in ('test', 'apply'):
             response = admit(command, json.loads(sys.stdin.buffer.read(8193)))
         else:

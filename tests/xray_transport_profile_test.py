@@ -72,6 +72,37 @@ class XrayTransportProfileTest(unittest.TestCase):
         outbounds = json.loads(rendered.stdout)["outbounds"]
         return next(outbound for outbound in outbounds if outbound["tag"] == f"xray-{profile}-out")
 
+    def test_runtime_validation_gives_xray_private_json_and_cleans_up(self):
+        source = self.work / 'rendered-config'
+        seen = self.work / 'validated-path'
+        source.write_text('{"outbounds": []}\n')
+        script = r'''
+source "$1"
+export VALIDATION_SOURCE="$2" VALIDATION_PATH="$3"
+xray() {
+  if [[ $# != 5 || "$1" != run || "$2" != -test || "$3" != -format=json ||
+        "$4" != -config || "$5" != *.json ]]; then
+    printf 'unexpected Xray argv: %s\n' "$*" >&2
+    return 29
+  fi
+  if ! cmp -s "$5" "$VALIDATION_SOURCE"; then
+    printf 'Xray received different configuration bytes\n' >&2
+    return 29
+  fi
+  python3 -c 'import os, stat, sys; assert stat.S_IMODE(os.stat(sys.argv[1]).st_mode) == 0o600' "$5" || return 29
+  printf '%s\n' "$5" >"$VALIDATION_PATH"
+  return 31
+}
+xray_test_config_file "$2"
+'''
+        result = subprocess.run(['bash', '-c', script, '_', str(self.runtime), str(source), str(seen)],
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 31, result.stderr)
+        staged = pathlib.Path(seen.read_text().strip())
+        self.assertEqual(staged.suffix, '.json')
+        self.assertFalse(staged.parent.exists())
+        self.assertTrue(source.exists())
+
     def test_selected_uri_outbound_gets_its_profile_mark_without_losing_transport(self):
         ai = self._xray("ai")
         cn = self._xray("cn")
@@ -172,6 +203,34 @@ profile_egress_gate_clear ai
         self.assertIn("add element inet dnscomplex ai_ready6 { ::/0 }", batch_text)
         self.assertEqual(batch_text.count("flush set inet dnscomplex ai_ready4"), 2)
         self.assertEqual(batch_text.count("flush set inet dnscomplex ai_ready6"), 2)
+
+    def test_start_post_uses_xray_main_pid_socket_ownership(self):
+        unit = (self.root / "etc/systemd/system/xray-dnscomplex.service").read_text()
+        script = r'''source "$1"
+need_root() { return 0; }
+AI_EGRESS_MODE=xray
+CN_EGRESS_MODE=xray
+XRAY_AI_SOCKS_PORT=16054
+XRAY_CN_SOCKS_PORT=16055
+systemctl() {
+  if [[ "$1" == show ]]; then printf '%s\n' "$2" >/dev/null; printf '482\n'; else return 1; fi
+}
+kill() { return 0; }
+sleep() { SECONDS=10; }
+ss() { printf 'LISTEN 0 128 127.0.0.1:%s 0.0.0.0:* users:(("xray",pid=%s,fd=8))\n' "${3##*:}" "$owner"; }
+profile_egress_gate_open() { printf 'open %s\n' "$1"; }
+profile_egress_gate_clear() { printf 'clear %s\n' "$1"; }
+owner=$2
+egress_ready_cmd xray-start 482
+'''
+        for owner in ("482", "4820"):
+            with self.subTest(owner=owner):
+                result = subprocess.run(["bash", "-c", script, "_", str(self.runtime), owner],
+                                        text=True, capture_output=True, timeout=10)
+                self.assertEqual(result.returncode == 0, owner == "482", result.stderr)
+                expected = ["open ai", "open cn"] if owner == "482" else ["clear ai", "clear cn"]
+                self.assertEqual(result.stdout.splitlines(), expected)
+        self.assertIn('ExecStartPost=/usr/local/sbin/dnscomplex egress-ready xray-start "$MAINPID"', unit)
 
     def test_xray_gate_is_open_requires_both_families_but_ipsec_requires_v4(self):
         stub = self.work / "nft"

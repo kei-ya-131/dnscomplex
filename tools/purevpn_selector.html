@@ -11,6 +11,7 @@
   #purevpnSelector [type="button"]:disabled { opacity:.55; cursor:not-allowed; }
   #purevpnSelector .purevpn-result-detail { display:block; margin-top:4px; color:var(--muted); }
   #purevpnSelector td:nth-child(3) { overflow-wrap:anywhere; }
+  #purevpnSelector .purevpn-progress { margin:10px 0; }
 </style>
 <section id="purevpnSelector" aria-labelledby="purevpnTitle">
   <div class="section-head">
@@ -48,8 +49,10 @@
       <button type="button" id="purevpnTestSelected">實測所選節點</button>
       <button type="button" id="purevpnTestFiltered">實測目前篩選</button>
       <button type="button" id="purevpnTestAll">實測全部節點（AI／CN）</button>
+      <button type="button" id="purevpnShowAll" aria-pressed="false">顯示全部候選</button>
       <span class="form-hint" id="purevpnTestHint"></span>
     </div>
+    <div id="purevpnProgress" class="purevpn-progress" aria-live="polite"></div>
     <div id="purevpnTableWrap" style="overflow-x:auto">
       <table aria-label="PureVPN 候選節點">
         <thead><tr><th scope="col">選擇</th><th scope="col">地區 / 城市</th><th scope="col">伺服器</th><th scope="col">健康</th><th scope="col">推薦</th></tr></thead>
@@ -76,6 +79,8 @@
   let busy = false;
   let selection = '';
   let freshEvidence = null;
+  let currentJobId = '';
+  let showAll = false;
   let statusRequest = 0;
   let lastExpiryCheck = Date.now();
 
@@ -106,6 +111,44 @@
   }
   function selectedServices() {
     return [...$('purevpnServices').querySelectorAll('input[type="checkbox"]:checked')].map((input) => input.value);
+  }
+  function saveServices() {
+    try { localStorage.setItem(`purevpn-services-${profile}`, JSON.stringify(selectedServices())); } catch { /* Storage can be disabled. */ }
+  }
+  function restoreServices() {
+    let saved = [];
+    try { saved = JSON.parse(localStorage.getItem(`purevpn-services-${profile}`) || '[]'); } catch { saved = []; }
+    const allowed = new Set((catalog?.services || []).map((service) => service.id));
+    const choices = saved.filter((service) => allowed.has(service));
+    if (!choices.length && profile === 'ai') choices.push('openai');
+    $('purevpnServices').querySelectorAll('input[type="checkbox"]').forEach((input) => { input.checked = choices.includes(input.value); });
+  }
+  function saveFilters() {
+    try { localStorage.setItem(`purevpn-filters-${profile}`, JSON.stringify({region:$('purevpnRegion').value, city:$('purevpnCity').value})); } catch { /* Storage can be disabled. */ }
+  }
+  function restoreFilters() {
+    let saved = {};
+    try { saved = JSON.parse(localStorage.getItem(`purevpn-filters-${profile}`) || '{}'); } catch { saved = {}; }
+    if ([...$('purevpnRegion').options].some((option) => option.value === saved.region)) $('purevpnRegion').value = saved.region;
+    updateFilters();
+    if ([...$('purevpnCity').options].some((option) => option.value === saved.city)) $('purevpnCity').value = saved.city;
+  }
+  function rankedCandidates(items) {
+    const policy = profile === 'cn' ? new Set(['CN']) : allowedAiRegions;
+    return [...items].sort((a, b) => {
+      const ar = resultFor(a.hostname), br = resultFor(b.hostname);
+      const score = (item, result) => {
+        const fresh = result && Date.now() - (result.tested_at ?? report?.tested_at) * 1000 < evidenceTtlMs;
+        const valid = Boolean(result?.passed) && policy.has(String(result.country || '').toUpperCase());
+        const successRate = (result?.successes || []).filter((service) => profile === 'cn' || selectedServices().includes(service)).length /
+          Math.max((result?.attempts || []).filter((attempt) => profile === 'cn' || selectedServices().includes(attempt.service)).length, 1);
+        return [valid ? 0 : 1, valid && fresh ? 0 : 1, fresh ? 0 : 1, -successRate,
+          Number.isFinite(result?.latency_ms) ? result.latency_ms : Number.MAX_SAFE_INTEGER, item.city || '', item.hostname];
+      };
+      const aa = score(a, ar), bb = score(b, br);
+      for (let i = 0; i < aa.length; i++) if (aa[i] !== bb[i]) return aa[i] < bb[i] ? -1 : 1;
+      return 0;
+    });
   }
   function updateFilters() {
     const rows = candidates();
@@ -144,7 +187,16 @@
     $('purevpnState').textContent = statusLabels[report?.state] || statusLabels.idle;
     $('purevpnState').className = report?.state === 'failed' || report?.state === 'recovery-required' ? 'bad' : '';
     $('purevpnApply').textContent = `確認並套用到 ${profile.toUpperCase()}`;
-    const eligible = filteredCandidates();
+    const ranked = rankedCandidates(filteredCandidates());
+    const eligible = showAll ? ranked : ranked.slice(0, 5);
+    const recommendedHost = ranked.find((item) => item.passed && item.fresh)?.hostname;
+    $('purevpnShowAll').textContent = showAll ? '只看建議短清單' : `顯示全部候選（${ranked.length}）`;
+    $('purevpnShowAll').setAttribute('aria-pressed', String(showAll));
+    const done = Number(report?.completed || 0), total = Number(report?.total || 0);
+    const estimate = Number(report?.estimate_seconds || 0);
+    $('purevpnProgress').textContent = report?.state === 'testing' ?
+      `實測進度：${done}／${total}；目前 ${report.current_profile ? report.current_profile.toUpperCase() + ' · ' : ''}${report.current_hostname || '準備下一項'}。${estimate ? `預估剩餘 ${Math.ceil(estimate / 60)} 分鐘。` : ''}` :
+      (report?.results?.length ? `本次完成 ${report.completed || report.results.length}／${report.total || report.results.length} 項。` : '');
     const rows = $('purevpnRows');
     rows.replaceChildren();
     if (!eligible.length) {
@@ -173,9 +225,14 @@
         if (details.length) { const small = document.createElement('small'); small.className = 'purevpn-result-detail'; small.textContent = details.join(' · '); health.append(small); }
       }
       const recommended = document.createElement('td');
-      const isRecommended = report?.recommended === item.hostname && isEvidenceFresh() && freshResult(result);
-      if (isRecommended) { const badge = document.createElement('span'); badge.className = 'badge ok'; badge.textContent = '實測推薦'; recommended.append(badge); }
+      const isRecommended = item.hostname === recommendedHost && report?.state === 'ready';
+      if (isRecommended) { const badge = document.createElement('span'); badge.className = 'badge ok'; badge.textContent = `推薦${Number.isFinite(result.latency_ms) ? ` · ${result.latency_ms} ms` : ''}`; recommended.append(badge); }
       else recommended.textContent = item.hostname === current.hostname ? '目前使用' : '—';
+      if (result?.expires_at) {
+        const expiry = document.createElement('small'); expiry.className = 'purevpn-result-detail';
+        expiry.textContent = result.fresh === false || !freshResult(result) ? '證據已過期' : `有效至 ${new Date(result.expires_at * 1000).toLocaleTimeString()}`;
+        health.append(expiry);
+      }
       tr.append(choose, place, host, health, recommended); rows.append(tr);
     }
     const target = applyTarget();
@@ -183,20 +240,23 @@
     if (!isEvidenceFresh()) $('purevpnApplyHelp').textContent = '請先完成實測，結果有效 10 分鐘。';
     else if (!target) $('purevpnApplyHelp').textContent = profile === 'cn' ? '只接受通過實測且出口國家為中國大陸（CN）的新節點；沒有合資格節點時保留原設定。' : '請選擇已通過指定服務實測、且不是目前節點的新節點。';
     else $('purevpnApplyHelp').textContent = `準備將 ${target} 套用到 ${profile.toUpperCase()}；按下後會再次確認。`;
-    $('purevpnTestHint').textContent = `${eligible.length} 個符合篩選 · 共 ${catalog?.candidates?.length || 0} 個候選`;
+    $('purevpnTestHint').textContent = `${showAll ? `顯示 ${eligible.length}` : `建議短清單 ${eligible.length} 項`} · 篩選後 ${ranked.length} 項 · 共 ${catalog?.candidates?.length || 0} 個候選`;
   }
   function setProfile(next) {
+    saveFilters();
     profile = next;
     selection = '';
     report = null;
     freshEvidence = null;
+    showAll = false;
+    try { currentJobId = localStorage.getItem(`purevpn-job-${profile}`) || ''; } catch { currentJobId = ''; }
     for (const tab of root.querySelectorAll('[data-purevpn-profile]')) tab.setAttribute('aria-selected', String(tab.dataset.purevpnProfile === profile));
     $('purevpnPanel').setAttribute('aria-labelledby', `purevpnTab${profile === 'ai' ? 'Ai' : 'Cn'}`);
     $('purevpnRegion').replaceChildren(new Option('全部地區', ''));
     const regions = [...new Set(candidates().map(canonicalRegion).filter(Boolean))].sort();
     for (const region of regions) $('purevpnRegion').add(new Option(regionLabel(region), region));
     $('purevpnRegion').value = '';
-    updateFilters();
+    restoreFilters();
     $('purevpnServicePicker').hidden = profile !== 'ai';
     setNotice(profile === 'cn' ? 'CN 只接受中國大陸出口' : 'AI 服務實測', profile === 'cn' ? '測試時會核對出口國家為 CN；香港節點不會作為後備。' : '第 1 階段只測試美國、日本、台灣、英國及澳洲節點。');
     loadStatus().catch((error) => setNotice('讀取測試狀態失敗', error.message, ''));
@@ -220,13 +280,14 @@
       $('purevpnCollectedAt').textContent = `清單時間：${collected && !Number.isNaN(collected.valueOf()) ? collected.toLocaleString() : '未知'}`;
       $('purevpnRegion').replaceChildren(new Option('全部地區', ''));
       for (const region of [...new Set(candidates().map(canonicalRegion).filter(Boolean))].sort()) $('purevpnRegion').add(new Option(regionLabel(region), region));
-      updateFilters();
+      restoreFilters();
       $('purevpnServices').replaceChildren();
       for (const service of (catalog.services || [])) {
         const label = document.createElement('label'); label.className = 'badge'; label.style.cursor = 'pointer';
-        const input = document.createElement('input'); input.type = 'checkbox'; input.value = service.id; input.checked = service.id === 'openai'; input.style.width = 'auto'; input.style.margin = '0 5px 0 0'; input.disabled = busy;
+        const input = document.createElement('input'); input.type = 'checkbox'; input.value = service.id; input.checked = false; input.style.width = 'auto'; input.style.margin = '0 5px 0 0'; input.disabled = busy;
         label.append(input, document.createTextNode(service.label || service.id)); $('purevpnServices').append(label);
       }
+      restoreServices();
       setNotice('節點清單已載入', `${candidates().length} 個 ${profile.toUpperCase()} 候選節點。${profile === 'cn' ? '只列出中國大陸節點。' : 'AI 候選限美國、日本、台灣、英國及澳洲。'}`);
       await loadStatus();
     } catch (error) {
@@ -242,7 +303,7 @@
     if (!catalog) return;
     const requestedProfile = profile;
     const request = ++statusRequest;
-    const data = await apiJson(`/api/purevpn/status?profile=${encodeURIComponent(requestedProfile)}`);
+    const data = await apiJson(`/api/purevpn/status?profile=${encodeURIComponent(requestedProfile)}${currentJobId ? `&job_id=${encodeURIComponent(currentJobId)}` : ''}`);
     if (request !== statusRequest || requestedProfile !== profile) return data;
     report = data;
     freshEvidence = null;
@@ -280,6 +341,15 @@
       const payload = {profile, services, scope, ...filter};
       if (scope === 'selected') payload.hostnames = candidatesToTest;
       const accepted = await apiJson('/api/purevpn/test', {method:'POST', headers, body:JSON.stringify(payload)});
+      currentJobId = accepted.job_id || '';
+      if (currentJobId) {
+        try {
+          localStorage.setItem(`purevpn-job-${profile}`, currentJobId);
+          if (scope === 'all') localStorage.setItem('purevpn-job-cn', currentJobId);
+        } catch { /* The in-page poll still tracks this job. */ }
+      }
+      report = {state:'testing', job_id:currentJobId, completed:0, total:accepted.total, estimate_seconds:accepted.estimate_seconds};
+      render();
       const next = await waitForStatus('testing', Math.max(480000, (85 * accepted.total + 150) * 1000));
       if (['ready', 'applied'].includes(next?.state)) {
         const reportedHosts = new Set((next.results || []).map((result) => result.hostname));
@@ -306,7 +376,9 @@
     setNotice(`正在套用到 ${destination}…`, hostname);
     try {
       const headers = {'Content-Type':'application/json', 'X-Dnscomplex-PureVPN':'1'};
-      await apiJson('/api/purevpn/apply', {method:'POST', headers, body:JSON.stringify({profile, hostname})});
+      const accepted = await apiJson('/api/purevpn/apply', {method:'POST', headers, body:JSON.stringify({profile, hostname})});
+      currentJobId = accepted.job_id || currentJobId;
+      try { if (currentJobId) localStorage.setItem(`purevpn-job-${profile}`, currentJobId); } catch { /* The in-page poll still tracks this job. */ }
       const next = await waitForStatus('applying');
       if (next.state === 'applied') {
         await loadCatalog();
@@ -329,9 +401,10 @@
       }
     });
   });
-  $('purevpnRegion').addEventListener('change', () => { updateFilters(); selection = ''; render(); });
-  $('purevpnCity').addEventListener('change', () => { selection = ''; render(); });
-  $('purevpnServices').addEventListener('change', () => { freshEvidence = null; render(); });
+  $('purevpnRegion').addEventListener('change', () => { updateFilters(); selection = ''; saveFilters(); render(); });
+  $('purevpnCity').addEventListener('change', () => { selection = ''; saveFilters(); render(); });
+  $('purevpnServices').addEventListener('change', () => { freshEvidence = null; saveServices(); render(); });
+  $('purevpnShowAll').addEventListener('click', () => { showAll = !showAll; render(); });
   $('purevpnTestSelected').addEventListener('click', () => runTest('selected'));
   $('purevpnTestFiltered').addEventListener('click', () => runTest('filtered'));
   $('purevpnTestAll').addEventListener('click', () => runTest('all'));

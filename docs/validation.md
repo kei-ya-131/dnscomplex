@@ -16,7 +16,7 @@ core 包含 README 原有必跑清單、域名分類／Xray／狀態交易／wat
 
 退出碼：`0`＝全部 PASS；`1`＝FAIL；`2`＝環境不可用或有 SKIP。巢狀 unittest 的 `OK (skipped=N)` 會轉成 SKIP。每條命令有時間與 log 大小限制；逾時會終止其程序群組並等候退出。一般失敗會停止後續步驟，不能將未執行項目當作通過。突然斷電／SIGKILL 可能留下部分 log 而沒有 report，這亦不算通過。
 
-全新安裝按 amd64／arm64 鎖定 sing-box 1.14.0、SmartDNS Release48.4、AdGuard Home v0.107.79 同 Xray v26.3.27 嘅下載檔及 SHA256。Debian 13 amd64 已驗證呢個組合，arm64 實機驗收待補。報告要記錄實際版本。私有 Debian 13 VM 可執行同一 workflow 測試入口。GitHub Actions 執行紀錄要以實際 workflow 結果為準。`core` 在 macOS 通過亦只代表該主機的回歸證據。
+按 installer 為 amd64／arm64 指定的下載版本及 SHA-256 驗收。報告保存架構及每個元件實際版本。Debian 13 CI 結果以該次 GitHub workflow 為準。macOS 本機回歸是獨立證據。
 
 ## 真實服務 binary 測試
 
@@ -82,7 +82,8 @@ VM_IPV4=192.0.2.2
 sudo python3 tools/vm_acceptance.py prepare \
   --scenario cold-boot --output /var/lib/dnscomplex-acceptance/cold-001 \
   --budget 900 \
-  --web-url "http://${VM_IPV4}:8088/" \
+  --web-url "https://${VM_IPV4}:8443/" \
+  --web-ca /var/lib/dnscomplex-web-tls/caddy/pki/authorities/local/root.crt \
   --health-url "http://${VM_IPV4}:9108/healthz"
 ```
 
@@ -99,7 +100,8 @@ prepare／verify 共用同一個總時間額度，不會在重啟或重試時重
 
 另兩個情境：
 
-- `operation-interruption`：指定真正 Web 操作產生的 `--operation-id`。外部故障注入流程須能把操作安全地停在 `prepared` 階段，讓工具收集穩定 baseline，然後才按覆核流程恢復操作並在套用期間重啟。工具直接讀取正式 manifest，重啟後要求同一 ID／action／candidate SHA 有 `rolled-back`、`rollback_state=verified`，設定與 binaries 回到 baseline。不能手填 operation JSON，也不能用已提交操作代替中斷恢復。本工具沒有加入生產 pause hook；沒有可控 prepared hold 的環境，此情境不可宣稱完成。
+- `operation-interruption` 使用同一個真實管理操作的 `--operation-id`。在指定的拋棄式 VM 上，`tools/vm_fault_hold.py` 可先為該 ID 和 action 設定暫停點，然後以相同 ID 作為 `Idempotency-Key` 從 Web API 送出操作。`prepared` 會停在 journal 已保存而設定尚未套用。`precommit` 會停在正式 postcheck 通過、檔案已改動而 commit marker 尚未寫入。`wait` 核對實際 writer 和 journal。保存 collector 的 `prepared.json` 後，在原有 writer 期限內執行已覆核的整機中斷並保存 hypervisor 當前事件。復機後以 `disarm` 清除暫停設定，並核對同一 ID、action、candidate SHA、`rolled-back`、`rollback_state=verified` 及受管理檔案的原始雜湊。以程序逾時、缺失的 pre-cut 證據或未復原的 journal 判為未通過。
+- 服務啟動後會寫入 AdGuard 等工作目錄。要在服務啟動前驗證完整檔案雜湊，可在該拋棄式 VM 的 `dnscomplex-restore-recovery.service` 加一次性 `ExecStartPost=-/usr/bin/python3 <驗收器絕對路徑> capture-rollback-files --record <prepared.json 絕對路徑>`。前置 `-` 讓取證失敗時仍能完成原生開機。此命令要求同一 VM、來源、操作、實際檔案回復 marker 和原期限，核對每一份 snapshot 並寫入 `rollback-files.json`。正式 `verify` 仍須在原期限內核對操作終態、服務健康和 journal 清理，並以 `file_evidence=before-service-start` 確認本次採用前置取證。驗收後移除測試 drop-in。
 - `component-rollback`：prepare 後，在同一 VM 按事前覆核的測試流程執行有界元件更新失敗注入，再 verify。這個情境不要求 reboot；要求四個元件與設定 SHA 回到 baseline，並讀取新的正式 `update-latest.log`，其中必須有失敗、開始回復及回復完成證據。注入方式、實際退出碼、程序清理及 snapshot 還原紀錄須另保存；mock 上游失敗只能稱為注入驗收，不等於真實 upstream 升級通過。Debian apt 更新沒有自動 OS 回復，不在此情境內。
 
 任何失敗都不由 collector 自動修復。透過 console 保存證據後按已覆核方案還原 snapshot，核對服務與外部流量，最後移除拋棄式 VM 的測試資源。未指定 VM、snapshot／console／故障注入控制器或外部 LAN 測試端時，整機驗收保持未完成。
@@ -117,13 +119,15 @@ profile 依當前 sing-box 設定中的 domain rule-set 及 route 次序判定�
 
 共享 CDN IP 可以同時在 AI/CN nftset；這只會列為觀測／警示，不會覆寫域名分類。gate 關閉、nft 讀取失敗、DNS 無可用地址、AI/CN 回 AAAA 或證據不足會回傳非零。權限不足的 nft 讀取是 unknown，並非 gate 已關閉或目的 IP 屬於 default。
 
-診斷總探測額度 20 秒，單次外部命令亦有上限；每份輸入／子程序輸出限制 8 MiB，最多顯示 16 個 A／AAAA 地址。只讀取設定及執行本機 DNS／nft 查詢，不重啟服務或修復路由。健康判定仍沿用 `health --json` 內的 `detail` 與 `recommended_action`；實際出口與客戶端問題需要真實流量證據。
+診斷共用 12 秒總額度，單次命令亦有上限。每份輸入與子程序輸出受 8 MiB 限制，每個 A／AAAA 家族最多顯示 32 個地址，截斷會回報失敗。診斷只讀設定、本機 DNS 和 nft 狀態。健康判定沿用 `health --json` 內的 `detail` 與 `recommended_action`。實際出口與客戶端問題需要獨立流量證據。
+
+要比較政策候選，準備兩個由同一版安裝器產生的本機 dry-run 根目錄，以及該階段實際使用的 SRS 檔。執行 `python3 tools/policy_rollout.py --baseline-root /path/to/baseline --candidate-root /path/to/candidate example.com`，核對分流、出口、規則順序和重疊。工具不查 DNS 或防火牆，缺少 SRS 時會回報 `unknown`。比對結果不能當成 LAN 測試或發布批准。
 
 實作依據：[GitHub container jobs](https://docs.github.com/en/actions/how-tos/write-workflows/choose-where-workflows-run/run-jobs-in-a-container)、[官方 checkout](https://github.com/actions/checkout)、[官方 artifact action](https://github.com/actions/upload-artifact)、[sing-box rule-set](https://sing-box.sagernet.org/configuration/rule-set/)、[sing-box v1.12 decompile CLI](https://github.com/SagerNet/sing-box/blob/v1.12.0/cmd/sing-box/cmd_rule_set_decompile.go)。這些介面文件不是本專案已在該版本實機通過的證據。
 
 ## 單機 RouterOS 回退與 DNS 更新窗口
 
-用固定 commit 的 CI artifact，核對其中的 `COMMIT` 和 `SHA256SUMS`，再將同一份 `install.sh` 用於全新 Debian 13 安裝、從 v0.3.1 升級及實機驗收。報告要記錄架構、四個元件實際版本和 installer SHA256。
+用固定 commit 的 CI artifact，核對其中的 `COMMIT` 和 `SHA256SUMS`，再將同一份 `install.sh` 用於全新 Debian 13 安裝、從 v0.3.3 升級及實機驗收。報告要記錄架構、四個元件實際版本和 installer SHA256。
 
 單機測試使用一部獨立 LAN 用戶端，閘道同 DNS 指向 RouterOS。用 README 嘅用戶端範本生成限時試點，設定獨立 IP／MAC 規則及返程路由，並將試點客戶端排除喺共用 `dnscomplex-clients` 規則之外。記錄規則狀態同封包，再喺隔離或限時試點環境阻斷該客戶端嘅 VM DNS 同轉發。驗證 Scheduler 停用兩條 DNS 轉送及專用路由，改由 RouterOS 回覆 UDP／TCP DNS 同轉發新 HTTPS 連線。解除故障後，核對三條規則自動接返。用新連線判斷切換，因為舊 conntrack 可保留原有轉送。
 
@@ -171,3 +175,58 @@ The reimport cases execute imports, removals and commits sequentially.
 Concurrent imports and coordinated RouterOS/VM expiry across reboot are outside
 these cases. Retaining the RouterOS installation ledger is part of the replay
 protection being tested.
+
+## 雙機回退、嚴格群組及遷移
+
+單機預設保留原 Scheduler、用戶端探測及獨立 DNS 接力。單機如需維護嚴格群組，可設定 `HA_HEALTH_URL=/readyz`，預演會產生含 Netwatch 和嚴格轉送規則的單機範本。設定備閘道時採用下列主備範本。升級安裝器後須另按試點流程匯入所需 RouterOS 設定。
+
+只在指定隔離 RouterOS／CHR 和 LAN 上匯入本次 dry-run 生成的 `routeros.rsc`。先匯出原設定及 RouterOS 備份，確認 console 可復原。核對橋接介面、管理 IP、舊 Netwatch 規則、FastTrack 排除與本次唯一的 `dnscomplex-ha-reconcile` scheduler。
+
+- 一般群組使用 `dnscomplex-clients`。雙機都不可達時，測試 client 的新 DNS 和 HTTPS 回到 RouterOS 直連。
+- 如果用戶端以 RouterOS 位址作 DNS，先核對 RouterOS 原有 DNS 服務允許已授權的 LAN 用戶端查詢，並有獨立於 dnscomplex 的上游解析器。雙機失效時，分別測試用戶端實際使用的 RouterOS DNS 和經 RouterOS 直連的獨立解析器，記錄 UDP／TCP 結果。
+- 主機或備機接管時，用同一 LAN 客戶端驗證 RouterOS 位址可達，以及轉送的 UDP／TCP DNS 回覆從原查詢地址返回。RouterOS 會對經它轉送到現役閘道的同網段 DNS 流量做來源轉換，讓回覆沿原路返回。這類查詢在 dnscomplex 的 DNS 日誌會顯示 RouterOS LAN 位址。用戶端在同網段直接連線到 dnscomplex 時會保留來源位址。
+- 嚴格群組使用 `dnscomplex-strict-clients`。為同一客戶端的 IPv4 與 IPv6 entry 設同一 `dnscomplex-strict:<識別>` 註解。IPv6 使用可涵蓋該設備實際位址的專用測試前綴。對外 IPv6 在這個只配置 IPv4 政策路由的範本中獨立阻擋。驗收要用實際 IPv6 連線，並覆蓋 WAN DNS、路由器 DNS 與外部 DoH。先核對 FastTrack 排除、停用 ICMP redirect，以及客戶端沒有已快取的替代閘道。若 LAN 內還有其他可直連外網的設備，必須先隔離嚴格客戶端的二層網段。
+- 核對主健備故障、主故障備健、雙故障、備先回、主先回及重啟。每場保存 `Netwatch` 狀態、路由、標記、NAT 目標、新連線與絕對時間。故障只能在可拋棄測試環境注入。
+- 還原時以該部路由器原始備份或獨立覆核的精確規則差異恢復，重驗 DNS、出口、可登入及清理狀態。
+
+## 管理 HTTPS、本地身份及監控
+
+以管理裝置核對 CA 指紋、允許的 CIDR 和 `https://<management-ip>:8443/`。執行相同瀏覽器任務前，確認一般 LAN 的直接登入遭拒、核准的裝置能登入、8088 私有 upstream 可從 loopback 被代理，舊 HTTP URL 只接收導向用的 GET／HEAD。升級前保存管理路由及 VM snapshot，並在 console 記錄回復的操作。
+
+在 console 建立第一位個人管理員：
+
+```bash
+sudo python3 /usr/local/lib/dnscomplex-web/web_identity.py \
+  --db /var/lib/dnscomplex-web/identity/identity.sqlite3 --username admin
+```
+
+已啟用的個人帳號可用同一指令加 `--reset-password` 復原；密碼從本機 TTY 讀取，原 session 會撤銷。驗收三種角色的實際 API 應答、跨分流操作拒絕、個人登出及管理員復原，確認操作識別可串到稽核。稽核資料保留 90 天，診斷包下載時限 24 小時。
+
+`dnscomplex render-config` 預設遮罩秘密，原有 `--redacted` 選項仍可使用。管理流程可用 `sudo dnscomplex render-config --raw` 查看已保存設定，其中敏感欄位為 `secret://欄位/ID` 引用。舊版字面值輸入仍可沿正常安裝及設定入口使用，儲存時會自動搬至 `/etc/dnscomplex/secrets`，無須重輸。秘密庫目錄限 `0700`，不可變檔案限 `0600`；輪換會產生新引用，既有交易可回復原引用及檔案。
+
+私有 `backup` 會一同保存引用、秘密庫及服務設定，檔案必須限制存取。復原及降版使用完整備份與相符版本。舊安裝器不會解析新引用，單獨匯出的 `config.env` 不能直接交給舊版降級。一般設定匯出及支援包不包含秘密庫，受限服務設定仍需包含 daemon 使用的實際憑證。
+
+`PROMETHEUS_MODE=local` 啟用本機 Prometheus／Alertmanager，UI 只讀經篩選的本機告警。先驗證 `/metrics`、告警分級、維護靜音、恢復及接收失敗；需要 webhook 時先以核准的 loopback 測試端驗收。使用 `examples/prometheus/` 的範例時，核對刮取地址是本機可達的 exporter，RouterOS 用的 readiness listener 則需要 RouterOS 可達。告警中只放受允許的欄位。
+
+Chromium 主控台流程可用 `node tests/web_ui_flows_test.cjs` 驗收。需準備本機 Playwright 與 Chromium，可用 `DNSCOMPLEX_UI_PLAYWRIGHT_MODULE` 和 `DNSCOMPLEX_UI_CHROMIUM` 指定既有版本。入口會用當前安裝器 dry-run 產生 HTML，API 使用本機 fixture。提供空的 `DNSCOMPLEX_UI_OUTPUT_DIR` 可保存截圖和結果。
+
+## LAN 證據與多閘道
+
+LAN 探測使用 `tools/lan_path_probe.py` 在指定測試客戶端執行。指定受測 RouterOS／DNS、目標域名、受信 HTTPS 探測服務及樣本身份。保留工具輸出的原始 JSON 做實機驗收；時間軸只匯入狀態、時間及身份，供與告警和操作紀錄對照。HTTPS 服務若有明確回報出口 IP，才可標為出口已驗證。
+
+在多閘道頁依序登記站點、閘道與角色，再核發一枚閘道限定憑證。`tools/gateway_report.py` 從閘道讀取本機快照，透過已驗證的 HTTPS 向中心送出白名單欄位。憑證放在只有該服務帳號可讀的本機檔。驗收要核對跨站憑證遭拒，中央離線時本機閘道仍能運作。
+
+`tools/policy_rollout.py` 的 `RolloutStateStore` 可把試點的核准時間窗及收據保存於每個操作的 `0700` 私有目錄。跨程序讀取時會核對簽章、原核准期限、候選 SHA-256 及實際操作紀錄。收據只可授權下一批一次。LAN 證據仍須符合該分流的 AAAA 政策和出口允許網段。
+
+逐站發布由操作員每次推進一筆。先在私有 `0600` JSON 中指定 `schema_version` 為 `1`、`operation_id`、`candidate_sha256`、首批試點的 `pilot_scope` 及 `targets`。`targets` 的 `site/gateway` 項目須與原核准佇列完全一致，每一項提供已核准 adapter 的絕對 `executable` 路徑、`sha256` 和該站的 LAN 身份清單 `scope`。各站與試點的 LAN 身份不可重疊，且均須在原核准範圍。資料庫、清單及 adapter 均放在操作帳號控制的私有目錄。
+
+```bash
+python3 tools/gateway_rollout.py \
+  --registry /path/to/private/registry.sqlite3 \
+  --allowlist /path/to/private/rollout-allowlist.json \
+  --pilot-state /path/to/private/pilot-state \
+  --operations-root /path/to/private/operation-manifests \
+  --evidence-root /path/to/private/site-receipts OPERATION_ID
+```
+
+adapter 須把 `dnscomplex.gateway-rollout.v1` 請求中的身份、候選和原期限對上實際操作。CLI 會用每站的實際操作 ID 重讀 `--operations-root` 的紀錄，並核對 `--evidence-root` 下同 ID 的 LAN 收據、候選、範圍和時間。回覆遺失時會保留 `running`，下次只以 `reconcile` 查明同一筆操作或由 adapter 回復。期限後的驗收無法批准擴大，已驗證回復或阻塞會停止後續站點。接上實際環境前，先在隔離站點驗證 adapter 的套用、查詢和回復。

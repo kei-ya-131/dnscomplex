@@ -44,11 +44,18 @@ def dispatch(handler):
             return
         data = json.dumps(handler.json_object(handler.read_body(8192)), ensure_ascii=False)
     elif handler.command == 'GET' and route == 'status':
-        profiles = parse_qs(target.query, max_num_fields=2).get('profile', [])
+        query = parse_qs(target.query, max_num_fields=2)
+        profiles = query.get('profile', [])
         if profiles not in (['ai'], ['cn']):
             handler.send_json({'message': '請選擇 AI 或 CN。'}, 400)
             return
         args = profiles
+        jobs = query.get('job_id', [])
+        if jobs:
+            if len(jobs) != 1 or not re.fullmatch(r'[0-9a-f]{32}', jobs[0]):
+                handler.send_json({'message': '背景工作編號不正確。'}, 400)
+                return
+            args.append(jobs[0])
     elif not (handler.command == 'GET' and route == 'catalog' and not target.query):
         handler.send_json({'message': '找不到此資源。'}, 404)
         return

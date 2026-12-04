@@ -5,6 +5,8 @@ import pathlib
 import socket
 import ssl
 import struct
+import subprocess
+import tempfile
 import unittest
 
 
@@ -400,6 +402,47 @@ class ProfileDataplaneProbeTest(unittest.TestCase):
         self.assertEqual((reserved["status"], reserved["reason"]),
                          ("unsupported", "invalid_probe_identity"))
         self.assertEqual(opened, [])
+
+
+class PolicyRuleCompatibility(unittest.TestCase):
+    def test_sing_box_auto_redirect_fallback_cannot_disqualify_an_existing_profile_route(self):
+        installer = (ROOT / 'install.sh').read_text()
+        manager = installer.split("<<'MANAGER'\n", 1)[1].split('\nMANAGER\n', 1)[0]
+        rules = '\n'.join((
+            '0: from all lookup local',
+            '220: from all lookup 220',
+            '9000: from all fwmark 0x2024/0x2025 goto 9002',
+            '9001: from all fwmark 0x2023 lookup 2022',
+            '9002: from all nop',
+            '10201: from all fwmark 0x3a1 lookup 301',
+            '10301: from all fwmark 0x301 lookup 301',
+            '32766: from all lookup main',
+            '32767: from all lookup default',
+            '32768: not from all fwmark 0x2024/0x2025 lookup 2022',
+        ))
+        script = '''source "$1"
+SINGBOX_AUTO_REDIRECT_OUTPUT_MARK=0x2024
+SINGBOX_AUTO_REDIRECT_OUTPUT_MARK_DEC=8228
+captured=$2
+ip() { printf '%s\\n' "$captured"; }
+ipsec_policy_rule_present "$3" 301 "$4"
+'''
+        with tempfile.TemporaryDirectory() as folder:
+            path = pathlib.Path(folder) / 'dnscomplex'
+            path.write_text(manager)
+            for mark, priority in (('0x301', '10301'), ('0x3a1', '10201')):
+                for case, modified, allowed in (
+                    ('sing-box fallback', rules, True),
+                    ('foreign lookup', rules.replace('32768: not from all fwmark 0x2024/0x2025 lookup 2022',
+                                                     '32768: not from all fwmark 0x2024/0x2025 lookup 999'), False),
+                    ('earlier lookup', rules.replace('32768:', '99:'), False),
+                    ('missing owned rule', '\n'.join(line for line in rules.splitlines()
+                                                      if not line.startswith(priority + ':')), False),
+                ):
+                    with self.subTest(mark=mark, case=case):
+                        result = subprocess.run(['bash', '-ec', script, '_', str(path), modified, mark, priority],
+                                                capture_output=True, text=True)
+                        self.assertEqual(result.returncode == 0, allowed, result.stderr)
 
 
 if __name__ == "__main__":

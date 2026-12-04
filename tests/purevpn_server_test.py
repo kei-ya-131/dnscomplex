@@ -24,12 +24,13 @@ class PortalServiceUnit(unittest.TestCase):
                      if line.startswith('StateDirectory='))
         self.assertIn(f'Environment=HOME=/var/lib/{state}', lines)
 
-
     def test_portal_preflights_xvfb_authentication_dependency(self):
         installer = SCRIPT.parent / 'purevpn-deploy/install-portal.sh'
         preflight = next(line for line in installer.read_text().splitlines()
                          if line.startswith('for dependency in '))
         self.assertIn('xauth', preflight.split())
+
+
 
 
 class UnixHTTP(http.client.HTTPConnection):

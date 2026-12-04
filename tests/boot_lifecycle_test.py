@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-import re
 import shlex
 import subprocess
 import tempfile
+import re
 import unittest
 from pathlib import Path
 
@@ -16,6 +16,102 @@ def unit(name):
 
 
 class BootLifecycleTest(unittest.TestCase):
+    def test_default_dry_run_creates_private_output_root(self):
+        parse_args = re.search(r'(?ms)^parse_args\(\) \{\n.*?^\}', INSTALLER).group()
+        with tempfile.TemporaryDirectory() as folder:
+            common = 'die() { return 2; }; DRY_RUN=0; DNSCOMPLEX_ROOT=$2\n'
+            command = common + parse_args + '\nTMPDIR=$1; parse_args --dry-run || exit $?; printf "%s\\n" "$DNSCOMPLEX_ROOT"'
+            default = subprocess.run(['bash', '-c', command, '_', folder, ''],
+                                     check=True, capture_output=True, text=True)
+            output = Path(default.stdout.strip())
+            self.assertEqual(output.parent, Path(folder))
+            self.assertEqual(output.stat().st_mode & 0o777, 0o700)
+            live = subprocess.run(['bash', '-c', command, '_', folder, '/'],
+                                  capture_output=True, text=True)
+            self.assertEqual(live.returncode, 2)
+
+    def test_interface_service_orders_active_strongswan_backend(self):
+        text = unit('dnscomplex-ipsec-ifaces.service')
+        before = next(line for line in text.splitlines() if line.startswith('Before='))
+        self.assertIn('strongswan-starter.service', before.removeprefix('Before=').split())
+
+    def test_interface_service_deletes_links_only_when_systemd_is_not_shutting_down(self):
+        text = unit('dnscomplex-ipsec-ifaces.service')
+        stop = next(line for line in text.splitlines() if line.startswith('ExecStop='))
+        argv = shlex.split(stop.removeprefix('ExecStop=').replace('$$', '$'))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            calls = root / 'calls'
+            for state, expected in [('stopping', False), ('', False), ('running', True), ('degraded', True)]:
+                with self.subTest(state=state):
+                    systemctl = root / 'systemctl'
+                    systemctl.write_text(f'#!/bin/sh\nprintf "%s\\n" {shlex.quote(state)}\nexit {0 if state == "running" else 1}\n')
+                    manager = root / 'dnscomplex'
+                    manager.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" > {shlex.quote(str(calls))}\n')
+                    for script in (systemctl, manager):
+                        script.chmod(0o700)
+                    calls.unlink(missing_ok=True)
+                    command = [a.replace('/usr/bin/systemctl', str(systemctl)).replace('/usr/local/sbin/dnscomplex', str(manager)) for a in argv]
+                    subprocess.run(command, check=True, capture_output=True, timeout=5)
+                    self.assertEqual(calls.exists(), expected)
+                    if expected:
+                        self.assertEqual(calls.read_text().strip(), 'ipsec-ifaces down')
+
+    def test_metrics_timer_arms_initial_sample_without_persistent_stamp(self):
+        timer = unit('dnscomplex-metrics-sample.timer').splitlines()
+        self.assertIn('OnActiveSec=5s', timer)
+        self.assertIn('OnUnitActiveSec=60s', timer)
+        self.assertNotIn('OnBootSec=5s', timer)
+        self.assertNotIn('Persistent=true', timer)
+
+    def test_installer_retries_initial_geosite_only_when_submission_is_busy(self):
+        entrypoint = '\nmain "$@"'
+        self.assertTrue(INSTALLER.rstrip().endswith(entrypoint.strip()))
+        with tempfile.TemporaryDirectory() as directory:
+            installer = Path(directory)/'definitions.sh'
+            installer.write_text(INSTALLER.rsplit(entrypoint, 1)[0])
+            attempts = Path(directory)/'attempts'
+            cases = ((3, '', 2, 0), (3, 'operation_id='+'a'*32, 1, 3),
+                     (1, '', 1, 1), (0, '', 1, 0))
+            for first, announcement, expected_calls, expected_status in cases:
+                with self.subTest(first=first, announcement=announcement):
+                    attempts.write_text('')
+                    bootstrap = '''
+source "$1"
+for stage in parse_args load_config collect_interactive_config validate_config require_debian13 \
+    require_root acquire_installer_maintenance_lock validate_adguard_bootstrap_password \
+    close_existing_lan_alias_before_render install_packages render_all validate_rendered_install \
+    release_installer_maintenance_lock enable_services start_installer_timers \
+    start_upgrade_dns_handoff finish_upgrade_dns_handoff log; do
+  eval "$stage() { return 0; }"
+done
+installer_live_dataplane_matches() { return 1; }
+DNSCOMPLEX_WEB_TLS_MODE=external
+first=$2
+announcement=$3
+attempts=$4
+sleep() { return 0; }
+dnscomplex() {
+  if [[ "$*" == update-geosite ]]; then
+    if [[ ! -s "$attempts" ]]; then
+      printf '%s\\n' 'activation' >> "$attempts"
+      if [[ -n "$announcement" ]]; then printf '%s\\n' "$announcement"; fi
+      return "$first"
+    fi
+    printf '%s\\n' 'activation' >> "$attempts"
+  fi
+  return 0
+}
+main
+'''
+                    result = subprocess.run(['bash', '-c', bootstrap, 'test', str(installer), str(first),
+                                             announcement, str(attempts)],
+                                            capture_output=True, text=True, timeout=15)
+                    self.assertEqual((attempts.read_text().splitlines().count('activation'), result.returncode),
+                                     (expected_calls, expected_status), result.stderr)
+                    if announcement:
+                        self.assertIn(announcement, result.stdout)
+
     def test_compatible_install_does_not_restart_the_live_dataplane(self):
         enable = re.search(r"(?ms)^enable_services\(\) \{\n.*?^\}", INSTALLER).group()
         functions = r"""
@@ -67,6 +163,7 @@ restore_service_units_in_order() {
   printf '%s\n' dnscomplex-ipsec-ready.service dnscomplex-routing.service smartdns.service
 }
 systemctl() {
+  if [[ "$1" == show ]]; then printf 'activating\n'; return 0; fi
   printf 'systemctl %s\n' "$*"
   case "$1" in
     start) return 1 ;;
@@ -90,40 +187,8 @@ systemctl() {
                             self.assertIn("systemctl restart smartdns.service", result.stdout)
                             self.assertNotIn(f"systemctl start {unit}", result.stdout)
                         else:
-                            self.assertEqual(result.stdout.count(f"systemctl start {unit}"), 2)
-
-    def test_interface_service_orders_active_strongswan_backend(self):
-        text = unit('dnscomplex-ipsec-ifaces.service')
-        before = next(line for line in text.splitlines() if line.startswith('Before='))
-        self.assertIn('strongswan-starter.service', before.removeprefix('Before=').split())
-
-    def test_interface_service_deletes_links_only_when_systemd_is_not_shutting_down(self):
-        text = unit('dnscomplex-ipsec-ifaces.service')
-        stop = next(line for line in text.splitlines() if line.startswith('ExecStop='))
-        argv = shlex.split(stop.removeprefix('ExecStop=').replace('$$', '$'))
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            calls = root / 'calls'
-            for state, expected in [('stopping', False), ('', False), ('running', True), ('degraded', True)]:
-                with self.subTest(state=state):
-                    systemctl = root / 'systemctl'
-                    systemctl.write_text(f'#!/bin/sh\nprintf "%s\\n" {shlex.quote(state)}\nexit {0 if state == "running" else 1}\n')
-                    manager = root / 'dnscomplex'
-                    manager.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" > {shlex.quote(str(calls))}\n')
-                    for script in (systemctl, manager):
-                        script.chmod(0o700)
-                    calls.unlink(missing_ok=True)
-                    command = [a.replace('/usr/bin/systemctl', str(systemctl)).replace('/usr/local/sbin/dnscomplex', str(manager)) for a in argv]
-                    subprocess.run(command, check=True, capture_output=True, timeout=5)
-                    self.assertEqual(calls.exists(), expected)
-                    if expected:
-                        self.assertEqual(calls.read_text().strip(), 'ipsec-ifaces down')
-
-    def test_metrics_timer_arms_initial_sample_without_persistent_stamp(self):
-        timer = unit('dnscomplex-metrics-sample.timer').splitlines()
-        self.assertIn('OnActiveSec=1s', timer)
-        self.assertIn('OnUnitInactiveSec=15s', timer)
-        self.assertNotIn('Persistent=true', timer)
+                            self.assertIn(f"systemctl start {unit}", result.stdout)
+                            self.assertIn("systemctl restart smartdns.service", result.stdout)
 
     def test_startup_waits_for_both_ipsec_profiles_before_opening(self):
         manager = re.search(r"(?ms)^routes_cmd\(\) [({]\n.*?^[)}]$", INSTALLER).group()
@@ -135,6 +200,7 @@ systemctl() {
             script += r"""
 IFS=$'\n\t'
 RUN_DIR=$1
+HA_MODE=single
 fail_cn=$2
 round=0
 need_root() { :; }
@@ -196,22 +262,74 @@ routes_cmd up
             self.assertFalse(pending.exists())
 
     def test_restore_joins_existing_network_readiness_jobs(self):
-        paths = re.findall(
-            r"(?ms)^    case \"\$active\" in\n      active\|activating\|reloading\).*?^    esac",
-            INSTALLER,
-        )
-        self.assertEqual(len(paths), 2)
-        for block in paths:
-            result = subprocess.run(['bash', '-c', r"""
-systemctl() { printf '%s %s\n' "$1" "$2"; }
-active=active
-for unit in dnscomplex-ipsec-ready.service dnscomplex-routing.service sing-box.service; do
-""" + block + "\ndone"], text=True, capture_output=True, check=True, timeout=5)
-            self.assertEqual(result.stdout.splitlines(), [
-                'start dnscomplex-ipsec-ready.service',
-                'start dnscomplex-routing.service',
-                'restart sing-box.service',
-            ])
+        units = ('dnscomplex-ipsec-ready.service', 'dnscomplex-routing.service', 'sing-box.service')
+        with tempfile.TemporaryDirectory() as folder:
+            snapshot = Path(folder) / 'service-state.tsv'
+            snapshot.write_text(''.join(f'{unit}\tenabled\tactive\n' for unit in units))
+            for function in ('restore_service_state', 'restore_service_state_file'):
+                with self.subTest(function=function):
+                    definition = re.search(r'(?ms)^' + function + r'\(\) \{\n.*?^\}', INSTALLER).group()
+                    fixture = r'''
+warn() { :; }
+validate_service_state_snapshot() { :; }
+service_state_supported() { :; }
+service_unit_allowed() { :; }
+restore_service_units_in_order() { printf '%s\n' dnscomplex-ipsec-ready.service dnscomplex-routing.service sing-box.service; }
+systemctl() { printf '%s\n' "$*"; }
+'''
+                    result = subprocess.run(['bash', '-c', fixture + definition + f'\n{function} "$1"',
+                                             '_', str(snapshot)], text=True, capture_output=True, check=True, timeout=5)
+                    self.assertEqual(result.stdout.splitlines()[-3:], [
+                        'start dnscomplex-ipsec-ready.service',
+                        'start dnscomplex-routing.service',
+                        'restart sing-box.service',
+                    ])
+
+    def test_firewall_reload_recognizes_the_active_standby_unit(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            handoff = root / 'dnscomplex-dns-upgrade.test'
+            handoff.mkdir()
+            rules = handoff / 'handoff.nft'
+            rules.write_text('standby dns rules\n')
+            firewall = root / 'nftables.conf'
+            firewall.write_text('primary firewall rules\n')
+            snapshot = root / 'service-state.tsv'
+            snapshot.write_text('nftables.service\tenabled\tactive\n')
+            for function in ('reload_installer_firewall', 'restore_service_state', 'restore_service_state_file'):
+                definition = re.search(r'(?ms)^' + function + r'\(\) \{\n.*?^\}', INSTALLER).group()
+                definition = definition.replace('/etc/nftables.conf', shlex.quote(str(firewall)))
+                definition = definition.replace('/run/lock/dnscomplex-dns-handoff.lock', '/dev/null')
+                for standby_active in ('yes', 'no'):
+                    with self.subTest(function=function, standby_active=standby_active):
+                        fixture = r'''
+dns_handoff=$2
+dns_handoff_active=1
+DNSCOMPLEX_RESTORE_HANDOFF_RULES=$dns_handoff/handoff.nft
+warn() { :; }
+validate_service_state_snapshot() { :; }
+service_state_supported() { :; }
+service_unit_allowed() { :; }
+restore_service_units_in_order() { printf '%s\n' nftables.service; }
+flock() { :; }
+systemctl() {
+  case "$1" in
+    is-active) [[ "$3" == "${dns_handoff##*/}-standby.service" && "$standby_active" == yes ]];;
+    restart) printf 'unexpected firewall restart\n'; return 1;;
+  esac
+}
+nft() { cat; }
+standby_active=$3
+'''
+                        proc = subprocess.run(['bash', '-c', fixture + definition + f'\n{function} "$1"',
+                                               '_', str(snapshot), str(handoff), standby_active],
+                                              capture_output=True, text=True, timeout=5)
+                        if standby_active == 'yes':
+                            self.assertEqual(proc.returncode, 0, proc.stderr)
+                            self.assertEqual(proc.stdout, 'primary firewall rules\nstandby dns rules\n')
+                        else:
+                            self.assertNotEqual(proc.returncode, 0)
+                            self.assertEqual(proc.stdout, '')
 
     def test_restore_dns_handoff_survives_apply_and_rollback(self):
         function = INSTALLER.split("restore_v2_backup() (\n", 1)[1].split("\n)\n", 1)[0]

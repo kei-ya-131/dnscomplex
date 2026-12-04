@@ -1,0 +1,31 @@
+global:
+  resolve_timeout: 5m
+
+route:
+  receiver: dnscomplex-local-test
+  group_by: ['alertname', 'severity', 'profile']
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  routes:
+    - matchers:
+        - severity="critical"
+      receiver: dnscomplex-local-test-critical
+      group_wait: 10s
+    - matchers:
+        - severity="warning"
+      receiver: dnscomplex-local-test-warning
+
+receivers:
+  # Default receiver intentionally has no notification integration. Alerts remain
+  # local in Alertmanager; configure delivery only in a private deployment file.
+  - name: dnscomplex-local-test
+  - name: dnscomplex-local-test-critical
+  - name: dnscomplex-local-test-warning
+  # 選配 loopback webhook。此 receiver 雖已定義但預設 route 不會使用；
+  # 如要通知，請複製本檔至私人設定並把所需 severity route 指向它。
+  # 外部目的地或憑證只能另外明確放在私人設定，不要提交到此範例。
+  - name: dnscomplex-loopback-webhook
+    webhook_configs:
+      - url: http://127.0.0.1:9099/alerts
+        send_resolved: true

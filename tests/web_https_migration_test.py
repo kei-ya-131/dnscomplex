@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+"""Management transport contracts on emitted source and loopback-only HTTP."""
+from http.client import HTTPConnection
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+from web_operation_contract_test import web_module
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class WebTransport(unittest.TestCase):
+    def setUp(self):
+        fixture = tempfile.TemporaryDirectory()
+        self.addCleanup(fixture.cleanup)
+        self.root = Path(fixture.name)
+        self.web = web_module(self.root)
+        self.web.parse_config = lambda: {'DNSCOMPLEX_WEB_PASSWORD': 'fixture-password',
+                                         'DNSCOMPLEX_WEB_LISTEN': '192.0.2.10', 'DNSCOMPLEX_WEB_PORT': '8088'}
+
+    def test_management_app_starts_on_loopback_and_requires_proxy(self):
+        with patch.object(self.web.subprocess, 'run'), patch.object(self.web, 'BoundedHTTPServer') as server:
+            self.web.main()
+        self.assertEqual(server.call_args.args[0], ('127.0.0.1', 8088))
+        self.assertTrue(server.return_value.require_https_proxy)
+
+    def test_verified_https_login_issues_secure_cookie_and_direct_http_has_no_login(self):
+        server = self.web.BoundedHTTPServer(('127.0.0.1', 0), self.web.Handler)
+        server.require_https_proxy = True
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(lambda: (server.shutdown(), thread.join(2), server.server_close()))
+
+        def request(method, path, headers=None, body=None):
+            client = HTTPConnection('127.0.0.1', server.server_port, timeout=3)
+            try:
+                client.request(method, path, body=body, headers=headers or {})
+                result = client.getresponse()
+                return result.status, result.getheader('Set-Cookie'), result.read()
+            finally:
+                client.close()
+
+        self.assertEqual(request('GET', '/login')[0], 426)
+        proxy = {'Host': '192.0.2.10:8443', 'X-Forwarded-Proto': 'https'}
+        self.assertEqual(request('GET', '/login', proxy)[0], 200)
+        password = b'username=admin&password=fixture-password'
+        self.assertEqual(request('POST', '/login', proxy, password)[0], 403)
+        accepted = request('POST', '/login', dict(proxy, Origin='https://192.0.2.10:8443'), password)
+        self.assertEqual(accepted[0], 303)
+        self.assertIn('Secure; HttpOnly; SameSite=Strict', accepted[1])
+
+    def test_installer_emits_scoped_caddy_proxy_and_credential_free_redirect(self):
+        config = self.root / 'config.env'
+        config.write_text((ROOT / 'examples/routeros-policy.config.env').read_text().replace('CHANGE_ME_', 'fixture-'))
+        emitted = self.root / 'emitted'
+        result = subprocess.run(['bash', str(ROOT / 'install.sh'), '--dry-run', '--config', str(config)],
+                                env=dict(os.environ, DNSCOMPLEX_ROOT=str(emitted)),
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        caddy = emitted / 'etc/dnscomplex/management.Caddyfile'
+        self.assertTrue(caddy.is_file(), 'HTTPS must be rendered by the normal installer')
+        content = caddy.read_text()
+        for directive in ('tls internal', 'reverse_proxy 127.0.0.1:8088', 'method GET HEAD', '426', 'remote_ip'):
+            self.assertIn(directive, content)
+        unit = (emitted / 'etc/systemd/system/dnscomplex-web-https.service').read_text()
+        self.assertIn('Environment=HOME=/var/lib/dnscomplex-web-tls', unit)
+
+
+if __name__ == '__main__':
+    unittest.main()

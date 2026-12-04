@@ -30,11 +30,17 @@ class MetricsBoundary(unittest.TestCase):
         self.m = importlib.util.module_from_spec(spec); spec.loader.exec_module(self.m)
         self.m.DB = str(self.root / 'metrics.sqlite3')
         self.m.SNAPSHOT = str(self.root / 'metrics.json')
+        self.m.READY_SNAPSHOT = str(self.root / 'ready.json')
         self.m.SAMPLE_LOCK = str(self.root / 'sample.lock')
         self.m.CONFIG = str(self.root / 'config.env')
         self.calls = 0
         self.health = 'healthy'
-        self.checks = []
+        self.checks = [{'name': 'default-ipv4-connectivity', 'status': 'ok'}]
+        self.gateway_dns = True
+        self.gateway_forwarding = True
+        self.gateway_dataplane = True
+        self.m.default_dataplane_reachable = lambda: self.gateway_dataplane
+        self.m.read_int = lambda path, default=0: int(self.gateway_forwarding) if path.endswith('/ip_forward') else default
         self.m.MAINTENANCE_LOCK = str(self.root / 'maintenance.lock')
         # External health/process work is replaced only below the sample boundary.
         self.m.run = self.fake_run
@@ -44,13 +50,27 @@ class MetricsBoundary(unittest.TestCase):
             return subprocess.CompletedProcess(args, 0 if self.health != 'unhealthy' else 1,
                                                json.dumps({'status': self.health, 'checks': self.checks}))
         if args[0] == 'dig':
-            return subprocess.CompletedProcess(args, 0, ';; Query time: 2 msec\n')
+            if '+short' in args:
+                return subprocess.CompletedProcess(args, 0 if self.gateway_dns else 1,
+                                                   '192.0.2.20\n' if self.gateway_dns else '')
+            return subprocess.CompletedProcess(args, 0, ';; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 1\n'
+                                               'probe.example. 60 IN A 192.0.2.20\n;; Query time: 2 msec\n')
         if args[0] == 'conntrack':
             return subprocess.CompletedProcess(args, 0, 'ipv4 tcp mark=0x301\nipv6 udp mark=0x351\n')
         return subprocess.CompletedProcess(args, 0, '1\n')
 
     def sample(self):
         self.m.sample()
+
+    def test_dns_metrics_distinguish_dns_failure_from_answers_even_if_dig_exits_zero(self):
+        replies = iter([
+            ';; ->>HEADER<<- opcode: QUERY, status: SERVFAIL, id: 1\n;; Query time: 1 msec\n',
+            ';; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 2\n;; Query time: 2 msec\n',
+            ';; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 3\nready.example. 20 IN A 192.0.2.10\n;; Query time: 7 msec\n',
+        ])
+        self.m.run = lambda *args, **kwargs: subprocess.CompletedProcess(args, 0, next(replies))
+        self.assertEqual(self.m.dns_sample(['failed.example', 'empty.example', 'ready.example']),
+                         {'success_ratio': 1 / 3, 'p50': 7.0, 'p95': 7.0})
 
     def start(self):
         from http.server import ThreadingHTTPServer
@@ -181,6 +201,41 @@ class MetricsBoundary(unittest.TestCase):
                 'cn': {'ipsec-dataplane-probe': 'ok'},
             })
         self.assertEqual(json.loads(self.get('/healthz')[1])['maintenance'], 'idle')
+
+    def test_router_readiness_uses_fresh_gateway_evidence_even_during_profile_failure(self):
+        self.health = 'unhealthy'
+        self.checks = [{'name': 'cn-ipsec-dataplane-probe', 'status': 'fail'}]
+        self.sample()
+        self.start()
+        self.assertEqual(self.get('/readyz')[0], 503, 'no readiness evidence yet')
+        self.m.sample_readiness()
+        self.assertEqual(self.get('/healthz')[0], 503, 'profile failure must still be visible')
+        self.assertEqual(self.get('/readyz')[0], 200, 'profile failure must not force RouterOS bypass')
+        self.gateway_dns = False
+        self.m.sample_readiness()
+        self.assertEqual(self.get('/readyz')[0], 503, 'failed gateway DNS must be visible')
+        self.gateway_dns = True
+        self.m.sample_readiness()
+        self.gateway_forwarding = False
+        self.m.sample_readiness()
+        self.assertEqual(self.get('/readyz')[0], 503, 'a populated chain cannot prove kernel forwarding')
+        self.gateway_forwarding = True
+        self.gateway_dataplane = False
+        self.m.sample_readiness()
+        self.assertEqual(self.get('/readyz')[0], 503, 'a route lookup cannot prove default data-plane reachability')
+        self.gateway_dataplane = True
+        self.m.sample_readiness()
+        old = time.time() - 30
+        os.utime(self.m.READY_SNAPSHOT, (old, old))
+        self.assertEqual(self.get('/readyz')[0], 503, 'old evidence must expire')
+
+    def test_empty_healthy_check_list_cannot_publish_a_valid_health_status(self):
+        self.checks = []
+        self.sample()
+        self.start()
+        code, body = self.get('/healthz')
+        self.assertEqual(code, 503)
+        self.assertEqual(json.loads(body)['status'], 'unknown')
 
     def test_sample_lock_prevents_a_second_process_collecting(self):
         # Hold the exact file lock in a separate process; --sample must only read

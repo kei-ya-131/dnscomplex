@@ -39,6 +39,63 @@ def sha(path):
     return value.hexdigest()
 
 
+def tree_sha(path):
+    value = hashlib.sha256()
+    def visit(item, rel):
+        info = item.lstat()
+        value.update((rel + ':' + oct(stat.S_IMODE(info.st_mode)) + ':').encode())
+        if item.is_symlink():
+            value.update(b'L' + os.readlink(item).encode())
+        elif item.is_dir():
+            value.update(b'D')
+            for child in sorted(item.iterdir()):
+                visit(child, rel + '/' + child.name)
+        elif item.is_file():
+            value.update(b'F')
+            with item.open('rb') as stream:
+                for block in iter(lambda: stream.read(1024*1024), b''):
+                    value.update(block)
+        else:
+            raise ValueError('unsafe snapshot type')
+    visit(Path(path), '.')
+    return value.hexdigest()
+
+
+def normalized_identity(identity, operation):
+    result = json.loads(json.dumps(identity))
+    snapshots = (operation or {}).get('snapshots') or {}
+    files = result['files']
+    for name in list(files):
+        if name in snapshots:
+            del files[name]
+            continue
+        path = Path(name)
+        for parent in path.parents:
+            if str(parent) not in snapshots or parent.is_symlink() or not parent.is_dir():
+                continue
+            # The rollback receipt already checks this directory tree. Keep
+            # separate identity checks for files reached through a symlink.
+            if path.resolve() == parent.resolve() / path.relative_to(parent):
+                del files[name]
+                break
+    return result
+
+
+def validate_snapshots(operation, *, verify_current=False):
+    snapshots = operation.get('snapshots')
+    if not isinstance(snapshots, dict) or not snapshots:
+        raise ValueError('operation has no validated file snapshots')
+    allowed_roots = ('/etc/', '/opt/', '/usr/bin/', '/usr/sbin/', '/usr/local/', '/var/lib/')
+    for raw_path, expected in snapshots.items():
+        path = Path(raw_path)
+        if (not path.is_absolute() or str(path) != raw_path or '..' in path.parts or
+                not raw_path.startswith(allowed_roots) or
+                not re.fullmatch('[a-f0-9]{64}', expected)):
+            raise ValueError('operation snapshot path or digest is invalid')
+        if verify_current and tree_sha(path) != expected:
+            raise ValueError(f'rollback snapshot mismatch: {raw_path}')
+
+
 def write_new(path, record):
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, 'w') as stream:
@@ -66,10 +123,14 @@ def new_record(scenario, identity, boot_id, now, budget, operation=None):
     if not 60 <= budget <= 3600:
         raise ValueError('budget must be 60..3600 seconds')
     if scenario == 'operation-interruption':
-        if not operation or operation.get('phase') != 'prepared':
-            raise ValueError('capture a real operation in prepared phase before mutation')
+        if not operation or operation.get('phase') not in ('prepared', 'applying'):
+            raise ValueError('capture a real operation at prepared or applying phase before commit')
         if not re.fullmatch('[a-f0-9]{32}', operation.get('id', '')):
             raise ValueError('invalid operation identity')
+        if (operation.get('rollback_state') != 'not-started' or
+                not re.fullmatch('[a-f0-9]{64}', operation.get('candidate_sha256', ''))):
+            raise ValueError('real uncommitted candidate and untouched rollback state required')
+        validate_snapshots(operation)
     return {'schema': 1, 'scenario': scenario, 'identity': identity, 'boot_id': boot_id,
             'started_at': now, 'deadline': now+budget, 'status': 'PENDING',
             'operation': operation}
@@ -87,9 +148,56 @@ def check_resume(record, identity, boot_id, now, operation=None):
     if record['scenario'] == 'operation-interruption':
         before = record['operation']
         if (not operation or any(operation.get(k) != before.get(k)
-                                 for k in ('id', 'action', 'candidate_sha256')) or
+                                 for k in ('id', 'action', 'candidate_sha256', 'snapshots')) or
                 operation.get('phase') != 'rolled-back' or operation.get('rollback_state') != 'verified'):
             raise ValueError('same operation must have a verified rollback')
+
+
+def check_recovery_capture(record, record_sha256, current_boot, now, capture):
+    operation = record.get('operation') or {}
+    verified_at = capture.get('verified_at')
+    if (record.get('schema') != 1 or record.get('status') != 'PENDING' or
+            record.get('scenario') != 'operation-interruption' or
+            current_boot == record['boot_id'] or capture.get('boot_id') != current_boot or
+            capture.get('record_sha256') != record_sha256 or
+            capture.get('operation_id') != operation.get('id') or
+            capture.get('candidate_sha256') != operation.get('candidate_sha256') or
+            capture.get('snapshots') != operation.get('snapshots') or
+            type(verified_at) not in (int, float) or
+            not record['started_at'] <= verified_at <= now < record['deadline']):
+        raise ValueError('recovered file readback does not match this operation, boot or deadline')
+
+
+def capture_recovered_files(record_path):
+    record = read_private(record_path)
+    recorded_operation = record['operation']
+    operation = operation_record(recorded_operation['id'])
+    current_boot = boot_id()
+    if (operation['phase'], operation['rollback_state']) != ('recovering', 'running'):
+        raise ValueError('capture must run after file recovery and before service recovery')
+    journal = RESTORE / ('transaction.op.'+operation['id'])
+    directory = journal.lstat()
+    marker = (journal/'files-recovered').lstat()
+    if (not stat.S_ISDIR(directory.st_mode) or not stat.S_ISREG(marker.st_mode) or
+            directory.st_uid != os.geteuid() or marker.st_uid != os.geteuid() or
+            (directory.st_mode | marker.st_mode) & 0o077):
+        raise ValueError('capture needs the private file-recovery marker')
+    identity = host_identity()
+    if any(identity[key] != record['identity'][key] for key in ('machine', 'source')):
+        raise ValueError('machine or source changed since baseline collection')
+    digest = sha(record_path)
+    capture = {'record_sha256': digest, 'boot_id': current_boot, 'operation_id': operation['id'],
+               'candidate_sha256': operation['candidate_sha256'], 'snapshots': operation['snapshots'],
+               'verified_at': time.time()}
+    check_recovery_capture(record, digest, current_boot, time.time(), capture)
+    if operation['action'] != recorded_operation['action']:
+        raise ValueError('operation action changed since baseline collection')
+    validate_snapshots(operation, verify_current=True)
+    if operation_record(operation['id']) != operation or not (journal/'files-recovered').is_file():
+        raise ValueError('operation left the file-recovery checkpoint during capture')
+    capture['verified_at'] = time.time()
+    check_recovery_capture(record, digest, current_boot, capture['verified_at'], capture)
+    write_new(record_path.parent/'rollback-files.json', capture)
 
 
 def check_update_log(record, before, after, text):
@@ -106,7 +214,7 @@ def operation_record(oid):
     if record.get('id') != oid or record.get('owner_unit') != f'dnscomplex-operation@{oid}.service':
         raise ValueError('operation owner identity mismatch')
     return {key: record.get(key) for key in
-            ('id', 'action', 'phase', 'candidate_sha256', 'rollback_state')}
+            ('id', 'action', 'phase', 'candidate_sha256', 'rollback_state', 'snapshots')}
 
 
 def host_identity():
@@ -124,8 +232,8 @@ def boot_id():
 
 def validate_url(url):
     parsed = urlsplit(url)
-    if parsed.scheme != 'http' or not parsed.hostname or parsed.username or parsed.password or parsed.fragment or parsed.query:
-        raise ValueError('use a credential-free HTTP URL for this VM listener')
+    if parsed.scheme not in ('http', 'https') or not parsed.hostname or parsed.username or parsed.password or parsed.fragment or parsed.query:
+        raise ValueError('use a credential-free HTTP or HTTPS URL for this VM listener')
     return url
 
 
@@ -134,14 +242,17 @@ def validate_listener_urls(web, health, cfg, local_addresses):
     for url, prefix, expected_path in ((web, 'DNSCOMPLEX_WEB', '/'),
                                         (health, 'DNSCOMPLEX_METRICS', '/healthz')):
         parsed = urlsplit(validate_url(url))
+        tls = prefix == 'DNSCOMPLEX_WEB' and 'DNSCOMPLEX_WEB_TLS_MODE' in cfg
+        if parsed.scheme != ('https' if tls else 'http'):
+            raise ValueError('management evidence needs the configured HTTPS listener')
         try:
             host = ipaddress.ip_address(parsed.hostname)
             listen = ipaddress.ip_address(cfg[prefix+'_LISTEN'])
-            port = int(cfg[prefix+'_PORT'])
+            port = int(cfg.get('DNSCOMPLEX_WEB_HTTPS_PORT', '8443')) if tls else int(cfg[prefix+'_PORT'])
         except (ValueError, KeyError):
             raise ValueError('listener must use a configured literal local IP/port') from None
         if (host not in local or (not listen.is_unspecified and host != listen) or
-                host.version != listen.version or (parsed.port or 80) != port or
+                host.version != listen.version or (parsed.port or (443 if tls else 80)) != port or
                 parsed.path != expected_path):
             raise ValueError('HTTP evidence must target this VM configured listener and endpoint')
 
@@ -163,11 +274,15 @@ def local_addresses():
 
 def collect(directory, record, label):
     """Every command shares the original budget; no deadline reset on reboot."""
+    ca = record.get('web_ca')
+    if ca is not None and sha(ca['path']) != ca['sha256']:
+        raise ValueError('management CA changed since prepare')
+    web_tls_options = ['--cacert', ca['path']] if ca else []
     commands = [
         ('health', [MANAGER, 'health', '--json'], 120),
         ('test', [MANAGER, 'test'], 120),
         ('web', ['curl', '--noproxy', '*', '--fail', '--silent', '--show-error',
-                 '--max-time', '5', record['web_url']], 8),
+                 '--max-time', '5', *web_tls_options, record['web_url']], 8),
         ('health-http', ['curl', '--noproxy', '*', '--fail', '--silent', '--show-error',
                          '--max-time', '5', record['health_url']], 8),
         ('jobs', ['systemctl', 'list-jobs', '--no-legend', '--no-pager'], 5),
@@ -197,8 +312,17 @@ def collect(directory, record, label):
     for path in OPERATIONS.glob('*/manifest.json'):
         value = read_private(path)
         if value.get('phase') not in ('committed', 'rolled-back'):
-            # The one prepared operation is allowed only in the pre-reboot capture.
-            if label != 'before' or value.get('id') != (record.get('operation') or {}).get('id') or value.get('phase') != 'prepared':
+            # The one held writer is allowed only at the exact recorded point
+            # before reboot. An applying writer is accepted only before its
+            # durable commit marker exists.
+            expected = (record.get('operation') or {}).get('phase')
+            held = (label == 'before' and value.get('id') == (record.get('operation') or {}).get('id') and
+                    value.get('phase') == expected and expected in ('prepared', 'applying') and
+                    value.get('snapshots') == (record.get('operation') or {}).get('snapshots'))
+            if held and expected == 'applying':
+                journal = RESTORE / ('transaction.op.' + value['id'])
+                held = journal.is_dir() and not (journal / 'committed').exists()
+            if not held:
                 raise ValueError('unfinished operation/recovery remains')
     remaining_journals = list(RESTORE.glob('transaction.*')) + list(RESTORE.glob('cleanup.transaction.*'))
     allowed = 'transaction.op.'+(record.get('operation') or {}).get('id', '')
@@ -218,13 +342,19 @@ def main(argv=None):
     prepare.add_argument('--budget', type=int, default=900)
     prepare.add_argument('--operation-id')
     prepare.add_argument('--web-url', type=validate_url, required=True)
+    prepare.add_argument('--web-ca', type=Path, help='verified public CA for the management listener')
     prepare.add_argument('--health-url', type=validate_url, required=True)
+    capture = sub.add_parser('capture-rollback-files')
+    capture.add_argument('--record', type=Path, required=True)
     verify = sub.add_parser('verify')
     verify.add_argument('--record', type=Path, required=True)
     args = parser.parse_args(argv)
     try:
         if os.geteuid() != 0:
             raise ValueError('run as root on the designated disposable VM')
+        if args.action == 'capture-rollback-files':
+            capture_recovered_files(args.record)
+            return 0
         versions = preflight('native')
         if args.action == 'prepare':
             args.output.mkdir(mode=0o700, parents=True, exist_ok=False)
@@ -233,13 +363,24 @@ def main(argv=None):
             cfg = host_config()
             validate_listener_urls(args.web_url, args.health_url, cfg, local_addresses())
             operation = operation_record(args.operation_id) if args.scenario == 'operation-interruption' else None
+            if operation:
+                validate_snapshots(operation)
+                identity = normalized_identity(identity, operation)
             record = new_record(args.scenario, identity, boot_id(), time.time(), args.budget, operation)
             record.update(web_url=args.web_url, health_url=args.health_url, versions=versions)
+            if args.web_ca:
+                ca = args.web_ca.resolve(strict=True)
+                if not ca.is_file() or not 0 < ca.stat().st_size <= 1024 * 1024:
+                    raise ValueError('expected a bounded public CA file')
+                record['web_ca'] = {'path': str(ca), 'sha256': sha(ca)}
             record['egress_modes'] = {p: cfg[p.upper()+'_EGRESS_MODE'] for p in ('ai', 'cn')}
             update_log = Path('/var/log/dnscomplex/update-latest.log')
             record['update_log_before'] = sha(update_log) if update_log.exists() else None
             record['before'] = collect(args.output, record, 'before')
-            if host_identity() != identity:
+            after_identity = host_identity()
+            if operation:
+                after_identity = normalized_identity(after_identity, operation)
+            if after_identity != identity:
                 raise ValueError('identity changed during baseline collection')
             if operation and operation_record(operation['id']) != operation:
                 raise ValueError('operation moved during baseline; use a controlled prepared-phase hold')
@@ -251,9 +392,19 @@ def main(argv=None):
         directory.mkdir(mode=0o700, exist_ok=False)  # one attempt; never overwrite evidence
         report = {'status': 'FAIL', 'scope': 'VM-local checks only; external LAN/RouterOS acceptance remains required'}
         try:
-            identity = host_identity()
-            validate_listener_urls(record['web_url'], record['health_url'], host_config(), local_addresses())
             operation = operation_record(record['operation']['id']) if record.get('operation') else None
+            if operation:
+                try:
+                    recovered_files = read_private(args.record.parent/'rollback-files.json')
+                except FileNotFoundError:
+                    validate_snapshots(operation, verify_current=True)
+                    report['file_evidence'] = 'after-service-start'
+                else:
+                    validate_snapshots(operation)
+                    check_recovery_capture(record, sha(args.record), boot_id(), time.time(), recovered_files)
+                    report['file_evidence'] = 'before-service-start'
+            identity = normalized_identity(host_identity(), operation)
+            validate_listener_urls(record['web_url'], record['health_url'], host_config(), local_addresses())
             check_resume(record, identity, boot_id(), time.time(), operation)
             if record['scenario'] == 'component-rollback':
                 update_log = Path('/var/log/dnscomplex/update-latest.log')
@@ -266,7 +417,7 @@ def main(argv=None):
                 # Keep the actual log privately, rather than a caller-provided success flag.
                 write_new(directory/'component-rollback-log.json', {'text': text})
             report['steps'] = collect(directory, record, 'after')
-            check_resume(record, host_identity(), boot_id(), time.time(), operation)
+            check_resume(record, normalized_identity(host_identity(), operation), boot_id(), time.time(), operation)
             report.update(status='PASS', boot_id=boot_id(), completed_at=time.time(),
                           prepared_sha256=sha(args.record), operation=operation)
         except (ValueError, OSError, KeyError) as exc:

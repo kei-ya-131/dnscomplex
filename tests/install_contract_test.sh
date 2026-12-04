@@ -354,7 +354,11 @@ assert_contains "$tmpdir/root/etc/smartdns/smartdns.conf" 'bind 127.0.0.1:6055 -
 assert_not_contains "$tmpdir/root/etc/smartdns/smartdns.conf" 'force-qtype-SOA 65'
 assert_contains "$tmpdir/root/etc/smartdns/smartdns.conf" 'cache-size 65536'
 assert_contains "$tmpdir/root/etc/smartdns/smartdns.conf" 'cache-persist yes'
-assert_contains "$tmpdir/root/etc/smartdns/smartdns.conf" 'cache-file /var/lib/smartdns/dnscomplex.cache'
+smartdns_cache_digest=$(
+  grep -E '^server(-tcp|-tls|-https|-quic|-h3)?[[:space:]]' "$tmpdir/root/etc/smartdns/smartdns.conf" |
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+)
+grep -Fxq "cache-file /var/lib/smartdns/dnscomplex.cache-$smartdns_cache_digest" "$tmpdir/root/etc/smartdns/smartdns.conf" || fail 'SmartDNS cache path must follow its rendered upstream groups'
 assert_contains "$tmpdir/root/etc/smartdns/smartdns.conf" 'cache-checkpoint-time 86400'
 assert_contains "$tmpdir/root/etc/smartdns/smartdns.conf" 'serve-expired-ttl 259200'
 assert_contains "$tmpdir/root/etc/smartdns/smartdns.conf" 'serve-expired-reply-ttl 3'
@@ -821,9 +825,8 @@ assert_contains "$tmpdir/root/usr/local/sbin/dnscomplex" '--version VERSION'
 assert_contains "$tmpdir/root/usr/local/sbin/dnscomplex" '--include-logs minimal|standard|full'
 assert_contains "$tmpdir/root/usr/local/sbin/dnscomplex" 'adguard_cache_diagnostics'
 assert_contains "$tmpdir/root/usr/local/sbin/dnscomplex" 'trace_domain_cmd'
-# shellcheck disable=SC2016
+assert_contains "$tmpdir/root/usr/local/sbin/dnscomplex" 'nftset_source=nft:list-set:observed-ip-membership'
 assert_contains "$tmpdir/root/usr/local/sbin/dnscomplex" 'actual_outbound=unknown'
-assert_contains "$tmpdir/root/usr/local/sbin/dnscomplex" 'IP membership does not reassign domain policy'
 assert_contains "$tmpdir/root/usr/local/sbin/dnscomplex" 'status_cmd "$@" ;;'
 assert_contains "$tmpdir/root/usr/local/sbin/dnscomplex" 'status [--verbose]'
 assert_contains "$tmpdir/root/usr/local/sbin/dnscomplex" 'set_socks_cmd'
@@ -1012,6 +1015,8 @@ assert_contains "$tmpdir/root/etc/systemd/system/dnscomplex-update.service" \
   'Environment=DNSCOMPLEX_TIMER_MODE=1'
 assert_not_contains "$tmpdir/root/etc/systemd/system/dnscomplex-metrics-sample.service" 'Restart='
 assert_not_contains "$tmpdir/root/etc/systemd/system/dnscomplex-metrics-sample.service" 'StartLimit'
+assert_contains "$tmpdir/root/etc/systemd/system/dnscomplex-metrics-sample.service" \
+  'After=network-online.target dnscomplex-metrics.service dnscomplex-restore-services.service'
 assert_contains "$tmpdir/root/etc/systemd/system/dnscomplex-metrics-sample.service" \
   'Environment=DNSCOMPLEX_TIMER_MODE=1'
 assert_contains "$tmpdir/root/etc/systemd/system/dnscomplex-network-ready.service" \
@@ -1320,7 +1325,7 @@ case "$enable_services_body" in
     ;;
 esac
 case "$enable_services_body" in
-  *'systemctl restart dnscomplex-ipsec-ready || warn'*'systemctl restart dnscomplex-routing || warn'*) ;;
+  *'systemctl stop dnscomplex-routing'*'systemctl restart dnscomplex-ipsec-ready || warn'*'systemctl start dnscomplex-routing || warn'*) ;;
   *) fail "installer must tolerate an unavailable external IPsec peer after local preflight succeeds" ;;
 esac
 installer_timers_body=$(sed -n '/^start_installer_timers() {/,/^}/p' "$repo_root/install.sh")
@@ -1345,17 +1350,17 @@ installer_main_body=$(awk '
   END { printf "%s", last }
 ' "$repo_root/install.sh")
 case "$installer_main_body" in
-  *start_upgrade_dns_handoff*install_packages*enable_services*finish_upgrade_dns_handoff*'DNSCOMPLEX_TIMER_MODE=1 dnscomplex update-geosite'*start_installer_timers*) ;;
+  *start_upgrade_dns_handoff*install_packages*enable_services*finish_upgrade_dns_handoff*activate_initial_geosite*start_installer_timers*) ;;
   *) fail "upgrade DNS handoff must cover package and service changes and release before live geosite publication" ;;
 esac
 assert_contains "$repo_root/install.sh" 'mktemp -d /var/tmp/dnscomplex-dns-upgrade.XXXXXX'
 assert_not_contains "$repo_root/install.sh" 'mktemp -d /run/dnscomplex-dns-upgrade.XXXXXX'
-# A temporary DNS process must be the PID we reap and cannot retain the
-# maintenance lock after the installer or restore command returns.
-assert_contains "$repo_root/install.sh" '(exec /usr/sbin/smartdns -f'
-assert_contains "$repo_root/install.sh" '(exec sing-box run'
-assert_contains "$repo_root/install.sh" '(exec /opt/AdGuardHome/AdGuardHome --web-addr 127.0.0.1:13000'
-assert_contains "$repo_root/install.sh" '8>&-) >"$dns_handoff/sing-box.log"'
+# The standby service owns its children and closes their maintenance fd.
+assert_contains "$repo_root/install.sh" 'systemd-run --quiet --collect --unit="${dns_handoff##*/}-standby"'
+assert_contains "$repo_root/install.sh" '--property=KillMode=control-group'
+assert_contains "$repo_root/install.sh" '/usr/sbin/smartdns -f -c "$dns_handoff/smartdns.conf"'
+assert_contains "$repo_root/install.sh" 'sing-box run -c "$dns_handoff/sing-box.json" 8>&- >"$dns_handoff/sing-box.log"'
+assert_contains "$repo_root/install.sh" '/opt/AdGuardHome/AdGuardHome --web-addr 127.0.0.1:13000 -c "$dns_handoff/AdGuardHome.yaml"'
 # Readiness DNS answers populate classification sets on the profile listeners.
 assert_contains "$repo_root/install.sh" '26053:example.com 26054:openai.com 26055:youku.com'
 
@@ -1366,8 +1371,17 @@ case "$enable_services_body" in
   *) fail "installer must retain DNS handoff during firewall reload" ;;
 esac
 case "$installer_main_body" in
-  *acquire_installer_maintenance_lock*install_packages*render_all*validate_rendered_install*release_installer_maintenance_lock*enable_services*'DNSCOMPLEX_TIMER_MODE=1 dnscomplex update-geosite'*'dnscomplex watchdog'*'DNSCOMPLEX_TIMER_MODE=1 dnscomplex refresh-nftsets'*'dnscomplex test || warn'*) ;;
+  *acquire_installer_maintenance_lock*install_packages*render_all*validate_rendered_install*release_installer_maintenance_lock*enable_services*activate_initial_geosite*'dnscomplex watchdog'*'DNSCOMPLEX_TIMER_MODE=1 dnscomplex refresh-nftsets'*'dnscomplex test || warn'*) ;;
   *) fail "installer must lock, preflight before service changes, and run final validation automatically" ;;
+esac
+installer_initial_geosite_body=$(awk '
+  /^activate_initial_geosite\(\) \($/ { inside=1; next }
+  inside && /^\)$/ { exit }
+  inside { print }
+' "$repo_root/install.sh")
+case "$installer_initial_geosite_body" in
+  *'DNSCOMPLEX_TIMER_MODE=1 DNSCOMPLEX_OPERATION_NONBLOCKING=1 dnscomplex update-geosite'*) ;;
+  *) fail "initial geosite activation must use the normal operation entrypoint" ;;
 esac
 assert_not_contains "$repo_root/install.sh" 'apt-get install -y smartdns'
 assert_not_contains "$repo_root/install.sh" 'https://sing-box.app/deb-install.sh'
@@ -1381,7 +1395,9 @@ assert_contains "$tmpdir/root/usr/local/lib/dnscomplex-web/app.py" \
 assert_contains "$tmpdir/root/usr/local/lib/dnscomplex-web/app.py" \
   '[DNSCOMPLEX, "apply-config", path]'
 assert_contains "$tmpdir/root/usr/local/lib/dnscomplex-web/app.py" \
-  '[sys.executable, "/usr/local/lib/dnscomplex-metrics/exporter.py", "--current"]'
+  'metrics_exporter.read_snapshot(metrics_exporter.SNAPSHOT, metrics_exporter.METRIC_AGE)'
+assert_not_contains "$tmpdir/root/usr/local/lib/dnscomplex-web/app.py" \
+  '[DNSCOMPLEX, "metrics-sample"]'
 assert_not_contains "$tmpdir/root/usr/local/lib/dnscomplex-web/app.py" \
   'os.replace(tmp, CONFIG)'
 assert_not_contains "$tmpdir/root/usr/local/lib/dnscomplex-web/app.py" \
@@ -1506,6 +1522,7 @@ spec = importlib.util.spec_from_file_location("dnscomplex_web_contract", app_pat
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 module.CONFIG = str(config)
+module.IDENTITY_DB = tmpdir / 'private' / 'identity.sqlite3'
 payload = urllib.parse.urlencode({"username": "admin", "password": "wrong"}).encode()
 handler = object.__new__(module.Handler)
 handler.headers = email.message.Message()
@@ -1554,7 +1571,8 @@ assert_not_contains "$tmpdir/root/usr/local/lib/dnscomplex-metrics/exporter.py" 
 assert_contains "$tmpdir/root/etc/systemd/system/dnscomplex-web.service" 'ExecStart=/usr/bin/python3 /usr/local/lib/dnscomplex-web/app.py'
 assert_contains "$tmpdir/root/etc/systemd/system/dnscomplex-metrics.service" 'ExecStart=/usr/bin/python3 /usr/local/lib/dnscomplex-metrics/exporter.py'
 assert_contains "$tmpdir/root/etc/systemd/system/dnscomplex-metrics-sample.service" 'ExecStart=/usr/local/sbin/dnscomplex metrics-sample'
-assert_contains "$tmpdir/root/etc/systemd/system/dnscomplex-metrics-sample.timer" 'OnUnitInactiveSec=15s'
+assert_contains "$tmpdir/root/etc/systemd/system/dnscomplex-metrics-sample.timer" 'OnActiveSec=5s'
+assert_contains "$tmpdir/root/etc/systemd/system/dnscomplex-metrics-sample.timer" 'OnUnitActiveSec=60s'
 assert_contains "$tmpdir/root/etc/systemd/system/xray-dnscomplex.service" 'ExecStart=/usr/local/bin/xray run -config /usr/local/etc/xray/config.json'
 assert_contains "$tmpdir/root/etc/prometheus/dnscomplex.rules.yml" 'DnscomplexConntrackHigh'
 assert_contains "$tmpdir/root/etc/prometheus/dnscomplex.rules.yml" 'DnscomplexAdGuardCacheEnabled'
@@ -1675,20 +1693,27 @@ assert_contains "$policy_tmp/root/usr/local/sbin/dnscomplex" 'routeros-send-redi
 assert_contains "$policy_tmp/root/var/lib/dnscomplex/routeros.rsc" '192.168.50.200'
 assert_contains "$policy_tmp/root/var/lib/dnscomplex/routeros.rsc" 'action=mark-routing'
 assert_contains "$policy_tmp/root/var/lib/dnscomplex/routeros.rsc" 'dst-port=53'
-assert_contains "$policy_tmp/root/var/lib/dnscomplex/routeros.rsc" 'src-address-list=dnscomplex-clients'
+assert_contains "$policy_tmp/root/var/lib/dnscomplex/routeros.rsc" ':local clients "dnscomplex-clients"'
 assert_contains "$policy_tmp/root/var/lib/dnscomplex/routeros.rsc" 'tool/netwatch/add'
 assert_contains "$policy_tmp/root/var/lib/dnscomplex/routeros.rsc" 'dnscomplex-primary-health'
 assert_contains "$policy_tmp/root/var/lib/dnscomplex/routeros.rsc" 'dnscomplex-secondary-health'
 assert_contains "$policy_tmp/root/var/lib/dnscomplex/routeros.rsc" 'type=http-get'
-assert_contains "$policy_tmp/root/var/lib/dnscomplex/routeros.rsc" 'url="http://192.168.50.200:9108/healthz"'
-assert_contains "$policy_tmp/root/var/lib/dnscomplex/routeros.rsc" 'url="http://192.168.50.201:9108/healthz"'
+assert_contains "$policy_tmp/root/var/lib/dnscomplex/routeros.rsc" 'host=192.168.50.200 port=9108 interval=10s timeout=2s'
+assert_contains "$policy_tmp/root/var/lib/dnscomplex/routeros.rsc" 'host=192.168.50.201 port=9108 interval=10s timeout=2s'
 assert_contains "$policy_tmp/root/var/lib/dnscomplex/routeros.rsc" 'dnscomplex-policy-to-vm-primary'
 assert_contains "$policy_tmp/root/var/lib/dnscomplex/routeros.rsc" 'dnscomplex-policy-to-vm-secondary'
 assert_contains "$policy_tmp/root/var/lib/dnscomplex/routeros.rsc" 'dnscomplex-fail-open'
 assert_not_contains "$policy_tmp/root/var/lib/dnscomplex/routeros.rsc" 'new-connection-mark=dnscomplex-fallback'
 assert_not_contains "$policy_tmp/root/var/lib/dnscomplex/routeros.rsc" 'dnscomplex-maintenance-https'
 assert_not_contains "$policy_tmp/root/var/lib/dnscomplex/routeros.rsc" '/ip/dhcp-server/network/set'
-assert_not_contains "$policy_tmp/root/var/lib/dnscomplex/routeros.rsc" 'src-address=192.168.50.0/24'
+awk '
+  /src-address=192[.]168[.]50[.]0\/24( |$)/ {
+    if ($0 !~ /\/ip\/firewall\/nat\/(add chain=srcnat|set \$hairpin)/ ||
+        $0 !~ /src-address-list=\$clients/ || $0 !~ /dst-address-list=dnscomplex-vm/ ||
+        $0 !~ /dst-port=53( |$)/) exit 1
+  }
+' "$policy_tmp/root/var/lib/dnscomplex/routeros.rsc" ||
+  fail "RouterOS LAN subnet matcher must be limited to enrolled DNS return NAT"
 assert_not_contains "$policy_tmp/root/var/lib/dnscomplex/routeros.rsc" '/interface/vlan/add'
 assert_contains "$repo_root/install.sh" 'disable_conflicting_lan_services'
 assert_contains "$repo_root/install.sh" 'disable_systemd_ssh_generator'
@@ -1831,7 +1856,12 @@ assert_contains "$tmpdir/root/usr/local/sbin/dnscomplex" 'monotonic_millis) + 14
 assert_contains "$tmpdir/root/usr/local/sbin/dnscomplex" 'restart_watchdog_unit_if_inactive "$unit" || return 1'
 assert_contains "$tmpdir/root/usr/local/sbin/dnscomplex" 'could not allocate SmartDNS probe state'
 assert_contains "$tmpdir/root/usr/local/sbin/dnscomplex" 'trap cleanup_restart_epoch_temp EXIT HUP INT TERM'
-assert_contains "$repo_root/install.sh" 'cron dnsutils python3 python3-bcrypt python3-yaml coreutils util-linux'
+install_packages_body=$(sed -n '/^install_packages() {/,/^}/p' "$repo_root/install.sh")
+for package in cron dnsutils python3 python3-bcrypt python3-yaml coreutils util-linux; do
+  if ! grep -Eq "(^|[[:space:]])$package([[:space:]]|$)" <<<"$install_packages_body"; then
+    fail "installer is missing required package $package"
+  fi
+done
 health_body=$(awk '
   /^health_cmd\(\) \{/ { inside=1 }
   inside { print }
@@ -2050,6 +2080,10 @@ legacy_reconcile_body=$(awk '
 ' "$tmpdir/root/usr/local/sbin/dnscomplex")
 case "$legacy_reconcile_body" in
   *'|| true'*) fail "legacy reconciliation retains best-effort failures" ;;
+esac
+case "$legacy_reconcile_body" in
+  *'write_singbox_egress_cmd --sync-socks'*'systemctl restart xray-dnscomplex sing-box'*'socks_runtime_ready_cmd "$SINGBOX_SOCKS_LISTEN" "$SINGBOX_SOCKS_PORT"'*) ;;
+  *) fail "full configuration repair must synchronize and verify the SOCKS listener" ;;
 esac
 assert_contains "$tmpdir/root/usr/local/sbin/dnscomplex" \
   'services-quiescing'

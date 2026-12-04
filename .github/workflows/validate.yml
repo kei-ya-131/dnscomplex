@@ -25,7 +25,7 @@ jobs:
       - name: Install test tools
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends ca-certificates git bash python3 python3-bcrypt python3-yaml jq nodejs curl xz-utils unzip zip procps util-linux coreutils findutils diffutils grep sed gawk openssl
+          apt-get install -y --no-install-recommends ca-certificates git bash python3 python3-bcrypt python3-yaml jq nodejs curl xz-utils unzip zip procps util-linux coreutils findutils diffutils grep sed gawk openssl promtool prometheus-alertmanager
       - uses: actions/checkout@v7
         with:
           persist-credentials: false

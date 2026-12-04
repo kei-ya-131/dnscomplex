@@ -24,12 +24,17 @@ class Unavailable(ValueError):
     pass
 CORE = (
     'web_operation_lifecycle', 'web_operation_contract', 'soak_resource_limits',
-    'purevpn_probe', 'purevpn_selector', 'purevpn_server',
-    'web_mutation_consistency', 'profile_mutation_safety', 'state_transaction_safety', 'restore_xray_order',
-    'parallel_binding_restore',
+    'web_mutation_consistency', 'profile_mutation_safety', 'state_transaction_safety',
     'domain_split_contract', 'egress_probe', 'xray_transport_profile',
     'watchdog_profile_isolation', 'profile_dataplane_probe', 'geosite_live_publication', 'redaction_crypto',
-    'quic_health_policy', 'routeros_client_failover', 'routeros_client_path_contract', 'dns_failover_relay', 'routeros_dns_relay_integration', 'validation_runner', 'vm_acceptance', 'trace_domain_diagnostics',
+    'quic_health_policy', 'restore_xray_order', 'parallel_binding_restore',
+    'routeros_client_failover', 'routeros_client_path_contract', 'dns_failover_relay',
+    'routeros_dns_relay_integration', 'validation_runner', 'vm_acceptance', 'vm_fault_hold', 'trace_domain_diagnostics',
+    'routeros_failover_contract', 'web_https_migration', 'web_rbac_audit', 'web_rbac_http',
+    'rule_preview', 'support_bundle_web', 'gateway_registry', 'gateway_report',
+    'gateway_rollout', 'lan_path_probe', 'policy_rollout', 'ops_alerting',
+    'secret_file_creation', 'secret_reference', 'metrics_resource_boundary', 'purevpn_selector',
+    'purevpn_probe', 'purevpn_server',
 )
 SERVICES = (
     ('apple_ai_domain_sources', ['--native-srs']),
@@ -42,8 +47,8 @@ SKIP = re.compile(r'^\s*(?:OK \(skipped=[1-9]\d*\)|SKIP(?:PED)?[: ]|.*\.\.\. ski
 
 def source_identity(root=ROOT):
     """Include dirty/untracked deliverables, independent of the commit label."""
-    files = [root/'install.sh', root/'README.md', root/'examples/routeros-policy.config.env']
-    for directory in ('tools', 'tests', '.github/workflows'):
+    files = [root/'install.sh', root/'README.md']
+    for directory in ('tools', 'tests', 'examples', '.github/workflows'):
         files.extend(p for p in (root/directory).rglob('*')
                      if p.is_file() and '__pycache__' not in p.parts and p.suffix != '.pyc')
     digest = hashlib.sha256()

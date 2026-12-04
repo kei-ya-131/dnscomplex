@@ -35,7 +35,7 @@ const labels={idle:'尚未執行',login:'等候 PureVPN 登入或收集完成',r
 const frame=document.getElementById('remote'); const line=document.getElementById('state'); let showViewer=false;
 async function read(){const res=await fetch('status',{cache:'no-store'});if(!res.ok)return;const state=await res.json();line.textContent=(labels[state.status]||state.status)+(state.collected_at ? ' · '+state.count+' 個候選 · '+new Date(state.collected_at).toLocaleString():'');
 if(showViewer&&state.status==='login'&&state.viewer){if(frame.hidden){frame.src='novnc/vnc.html?autoconnect=true&resize=scale&path='+encodeURIComponent('/purevpn/websockify');frame.hidden=false;}}else if(!frame.hidden){frame.hidden=true;frame.removeAttribute('src');}}
-for(const btn of document.querySelectorAll('[data-action]'))btn.onclick=async()=>{const action=btn.dataset.action;if(action==='forget'&&!window.confirm('清除本機的 PureVPN 登入工作階段？'))return;
+for(const btn of document.querySelectorAll('[data-action]'))btn.onclick=async()=>{const action=btn.dataset.action;if(action==='forget'&&!window.confirm('清除 PureVPN 登入工作階段？'))return;
 const res=await fetch('actions/'+action,{method:'POST',headers:{'X-PureVPN-Action':'1'}});if(!res.ok){line.textContent=res.status===409?'已有操作進行中。':'無法執行操作。';return;}showViewer=action==='login';await read();};
 new ResizeObserver(()=>parent.postMessage({purevpnPanelHeight:document.querySelector('main').offsetHeight},location.origin)).observe(document.querySelector('main'));
 read();setInterval(read,2000);
@@ -244,8 +244,7 @@ class PanelHandler(BaseHTTPRequestHandler):
         if attachment:
             self.send_header('Content-Disposition', 'attachment; filename="purevpn-candidates.json"')
         self.end_headers()
-        if body:
-            self.wfile.write(body)
+        self.wfile.write(body)
 
     def do_GET(self):
         runner = self.server.runner

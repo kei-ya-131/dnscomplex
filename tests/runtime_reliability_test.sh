@@ -234,8 +234,8 @@ DNSCOMPLEX_ROOT="$render_root" \
 manager="$render_root/usr/local/sbin/dnscomplex"
 [[ -x "$manager" ]] || fail "manager was not rendered"
 mkdir -p "$fake_root/usr/local/lib/dnscomplex-config"
-cp "$render_root/usr/local/lib/dnscomplex-config/candidate.py" \
-  "$fake_root/usr/local/lib/dnscomplex-config/candidate.py"
+cp "$render_root/usr/local/lib/dnscomplex-config/"{candidate,secret_store}.py \
+  "$fake_root/usr/local/lib/dnscomplex-config/"
 
 # The real embedded alias helper must stop within the watchdog deadline. A
 # deliberately slow address query expires the shared budget after it has
@@ -3021,14 +3021,29 @@ printf '%s\n' \
   >"$config_json"
 reset_state
 run_manager_with_fix_stub apply-config-json "$config_json"
-assert_contains "$config" "DNSCOMPLEX_WEB_PASSWORD='transaction-password'"
 assert_contains "$config" "DNSCOMPLEX_UPDATE_TIME='03:15'"
-assert_contains "$config" "AI_IPSEC_USERNAME='fixture-ai'"
 assert_contains "$calls" 'fix-stub fix'
+python3 - "$repo_root/tools" "$config" "$fake_root/etc/dnscomplex/secrets" <<'PY'
+from pathlib import Path
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from secret_store import read_config, resolve_config
+
+config = Path(sys.argv[2])
+stored = read_config(config)
+effective = resolve_config(stored, sys.argv[3])
+for field, expected in {'DNSCOMPLEX_WEB_PASSWORD': 'transaction-password',
+                        'AI_IPSEC_USERNAME': 'fixture-ai'}.items():
+    assert stored[field].startswith(f'secret://{field}/'), f'{field} was not stored by reference'
+    assert effective[field] == expected, f'{field} did not preserve its value'
+    assert f"{field}='{expected}'" not in config.read_text(), f'{field} was written literally'
+PY
+web_password_reference=$(grep -m1 '^DNSCOMPLEX_WEB_PASSWORD=' "$config")
 
 printf '%s\n' '{"DNSCOMPLEX_WEB_PASSWORD":"********"}' >"$config_json"
 run_manager_with_fix_stub apply-config-json "$config_json"
-assert_contains "$config" "DNSCOMPLEX_WEB_PASSWORD='transaction-password'"
+assert_contains "$config" "$web_password_reference"
 
 cp "$config" "$tmpdir/config-before-failed-json-apply.env"
 printf '%s\n' '{"DNSCOMPLEX_UPDATE_TIME":"02:45"}' >"$config_json"
@@ -3049,8 +3064,8 @@ egress_failure_called="$tmpdir/egress-failure-called"
 mkdir -p "$transaction_root/etc/dnscomplex" "$transaction_root/etc/sing-box" \
   "$transaction_base" "$transaction_run" "$transaction_root/usr/local/libexec"
 mkdir -p "$transaction_root/usr/local/lib/dnscomplex-config"
-cp "$render_root/usr/local/lib/dnscomplex-config/candidate.py" \
-  "$transaction_root/usr/local/lib/dnscomplex-config/candidate.py"
+cp "$render_root/usr/local/lib/dnscomplex-config/"{candidate,secret_store}.py \
+  "$transaction_root/usr/local/lib/dnscomplex-config/"
 cp "$config" "$transaction_config"
 cp "$render_root/usr/local/libexec/dnscomplex-restore-recover" \
   "$transaction_root/usr/local/libexec/dnscomplex-restore-recover"
@@ -3603,6 +3618,69 @@ fi
 run_watchdog healthy >"$tmpdir/final-lock-release.log" 2>&1
 assert_not_contains "$tmpdir/final-lock-release.log" 'coalescing invocation'
 assert_contains "$calls" 'dig '
+
+check_component_binary_snapshots() (
+  local work="$tmpdir/component-binaries"
+  local snapshot="$work/snapshot" fake_root="$work/root"
+  mkdir -p "$work/bin" "$work/next" "$fake_root/opt/AdGuardHome"
+  printf 'original sing-box\n' >"$work/bin/sing-box"
+  printf 'original SmartDNS wrapper\n' >"$work/smartdns-wrapper"
+  printf 'original Xray\n' >"$work/bin/xray"
+  printf 'original AdGuard\n' >"$fake_root/opt/AdGuardHome/AdGuardHome"
+  chmod 0755 "$work/bin/sing-box" "$work/bin/xray" "$work/smartdns-wrapper" \
+    "$fake_root/opt/AdGuardHome/AdGuardHome"
+  ln -s "$work/smartdns-wrapper" "$work/bin/smartdns"
+
+  export DNSCOMPLEX_FS_ROOT="$fake_root"
+  # shellcheck disable=SC1090
+  source "$manager"
+  export PATH="$work/bin:$PATH"
+  [[ $(command -v sing-box) == sing-box ]] || fail 'watchdog wrapper did not shadow sing-box'
+  backup_release_binaries "$snapshot" || fail 'could not back up actual release executables'
+  cmp "$snapshot/sing-box" "$work/bin/sing-box" || fail 'missing actual sing-box snapshot'
+  [[ ! -L "$snapshot/smartdns" ]] || fail 'SmartDNS snapshot points to a live wrapper'
+  cmp "$snapshot/AdGuardHome" "$fake_root/opt/AdGuardHome/AdGuardHome" ||
+    fail 'missing actual AdGuard snapshot'
+
+  printf 'candidate sing-box\n' >"$work/bin/sing-box"
+  printf 'candidate SmartDNS wrapper\n' >"$work/smartdns-wrapper"
+  printf 'candidate Xray\n' >"$work/bin/xray"
+  printf 'candidate AdGuard\n' >"$fake_root/opt/AdGuardHome/AdGuardHome"
+  printf 'different executable on PATH\n' >"$work/next/sing-box"
+  chmod 0755 "$work/next/sing-box"
+  export PATH="$work/next:$PATH"
+
+  install() {
+    [[ ${*: -1} != "$work/bin/sing-box" ]] || return 1
+    command install "$@"
+  }
+  if restore_release_binaries "$snapshot"; then
+    fail 'restore reported success despite one original executable failing to restore'
+  fi
+  cmp "$snapshot/xray" "$work/bin/xray" || fail 'failed binary prevented Xray restore'
+  cmp "$snapshot/AdGuardHome" "$fake_root/opt/AdGuardHome/AdGuardHome" ||
+    fail 'failed binary prevented AdGuard restore'
+  unset -f install
+
+  restore_release_binaries "$snapshot" || fail 'could not restore release executables'
+  cmp "$snapshot/sing-box" "$work/bin/sing-box" || fail 'actual sing-box executable was not restored'
+  cmp "$snapshot/smartdns" "$work/smartdns-wrapper" || fail 'original SmartDNS target was not restored'
+  [[ -L "$work/bin/smartdns" ]] || fail 'original SmartDNS link was replaced'
+  assert_contains "$work/next/sing-box" 'different executable on PATH'
+
+  cp() {
+    local argument
+    for argument in "$@"; do
+      [[ $argument != "$work/next/sing-box" ]] || return 1
+    done
+    command cp "$@"
+  }
+  if backup_release_binaries "$work/incomplete"; then
+    fail 'a failed binary copy was masked by a later successful backup'
+  fi
+)
+
+check_component_binary_snapshots
 
 update_calls="$tmpdir/update.calls"
 update_restored_bins="$tmpdir/update.restored-bins"

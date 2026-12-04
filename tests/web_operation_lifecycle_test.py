@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Emitted operation code: local files and real signals; no native systemd claims."""
-import fcntl
 import importlib.util
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -11,6 +11,8 @@ import subprocess
 import tempfile
 import time
 import unittest
+
+from web_operation_contract_test import web_module
 
 SOURCE = (Path(__file__).resolve().parents[1] / 'install.sh').read_text()
 
@@ -53,33 +55,58 @@ class Lifecycle(unittest.TestCase):
         mod.status(oid)
         self.assertEqual(before, (directory / 'manifest.json').read_bytes())
 
-    def test_scheduled_update_retries_only_before_submission(self):
+    def test_retry_after_reply_loss_resumes_same_id_even_after_commit(self):
         mod = self.module()
-        mod.LOCK.parent.mkdir(parents=True)
-        mod.systemctl = lambda *args: ''
-        with mod.LOCK.open('w') as holder:
-            mod.LOCK.chmod(0o600)
-            fcntl.flock(holder, fcntl.LOCK_EX)
-            with self.assertRaises(BlockingIOError):
-                mod.submit('update-geosite', {})
-            with self.assertRaises(BlockingIOError):
-                mod.submit('update-geosite', {}, lock_timeout=0.02)
-            self.assertEqual(list(mod.OPERATIONS.iterdir()), [])
-
-            original_sleep = mod.time.sleep
-            def release_lock(_):
-                fcntl.flock(holder, fcntl.LOCK_UN)
-
-            try:
-                mod.time.sleep = release_lock
-                result = mod.submit('update-geosite', {}, lock_timeout=1)
-            finally:
-                mod.time.sleep = original_sleep
-
-        self.assertEqual(result['phase'], 'queued')
-        self.assertEqual(len(list(mod.OPERATIONS.iterdir())), 1)
+        calls = []
+        mod.systemctl = lambda *args: calls.append(args) or ''
+        key = '6' * 32
+        payload = {'profile': 'ai', 'value': 'fixture.example'}
+        accepted = mod.submit('add-domain', payload, request_id=key)
+        self.assertEqual(accepted['operation_id'], key)
+        with mod.locked(mod.LOCK):
+            self.assertEqual(mod.submit('add-domain', payload, request_id=key)['phase'], 'queued')
+        mod.update(key, phase='committed')
+        self.assertEqual(mod.submit('add-domain', dict(reversed(list(payload.items()))), request_id=key)['phase'], 'committed')
+        self.assertEqual(len([command for command in calls if command[:2] == ('--no-block', 'start')]), 1)
         with self.assertRaises(mod.OperationBusy):
-            mod.submit('update-geosite', {}, lock_timeout=1)
+            mod.submit('add-domain', {'profile': 'cn', 'value': payload['value']}, request_id=key)
+
+    def test_watchdog_gate_defers_queued_handoff_but_blocks_recovery(self):
+        mod = self.module()
+        mod.systemctl = lambda *args: ''
+        oid = mod.submit('set-update-time', {'value': '04:21'})['operation_id']
+        helper = self.root / 'operation.py'
+        env = dict(os.environ, DNSCOMPLEX_FS_ROOT=str(mod.ROOT), DNSCOMPLEX_OPERATION_ID='')
+
+        def gate(*args):
+            return subprocess.run(['python3', str(helper), 'gate', *args], env=env,
+                                  capture_output=True, timeout=5).returncode
+
+        with mod.locked(mod.LOCK):
+            self.assertEqual(gate(), 3)
+            self.assertEqual(gate('--defer-queued'), 6)
+            mod.update(oid, deadline=int(time.time()) - 1)
+            self.assertEqual(gate('--defer-queued'), 3)
+            mod.update(oid, phase='recovery-required', deadline=int(time.time()) + 60)
+            self.assertEqual(gate('--defer-queued'), 3)
+            mod.update(oid, phase='rolled-back', rollback_state='verified')
+            self.assertEqual(gate('--defer-queued'), 0)
+
+    def test_setting_revision_is_checked_before_operation_is_enqueued(self):
+        mod = self.module()
+        calls = []
+        mod.systemctl = lambda *args: calls.append(args) or ''
+        cfg = mod.ROOT / 'etc/dnscomplex/config.env'
+        cfg.parent.mkdir(parents=True)
+        cfg.write_text("AI_EGRESS_MODE='ipsec'\n")
+        seen = mod.config_revision(cfg)
+        cfg.write_text("AI_EGRESS_MODE='xray'\n")
+        with self.assertRaises(mod.OperationPrecondition):
+            mod.submit('config', {'CN_EGRESS_MODE': 'ipsec'}, if_match=seen)
+        self.assertFalse(calls)
+        self.assertFalse(list(mod.OPERATIONS.glob('*/manifest.json')))
+        current = mod.config_revision(cfg)
+        self.assertEqual(mod.submit('config', {'CN_EGRESS_MODE': 'ipsec'}, if_match=current)['phase'], 'queued')
 
     def test_systemd_writer_has_bounded_cgroup_recovery_and_clean_stop_hook(self):
         def emitted_unit(description):
@@ -95,6 +122,8 @@ class Lifecycle(unittest.TestCase):
             self.assertIn(text, unit)
         self.assertNotIn('dnscomplex-web.service', unit)
         recovery = emitted_unit('Recover dnscomplex persistent operation')
+        recovery_after = next(line for line in recovery.splitlines() if line.startswith('After='))
+        self.assertIn('dnscomplex-restore-services.service', recovery_after.split('=', 1)[1].split())
         guard = emitted_unit('Outer deadline for dnscomplex persistent operation')
         writer_runtime = seconds(unit, 'RuntimeMaxSec')
         writer_stop = seconds(unit, 'TimeoutStopSec')
@@ -278,6 +307,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main "$@"; fi
         import base64, email.message, io, sys, types
         mod=self.module(); mod.systemctl=lambda *args:''
         candidate=types.ModuleType('candidate'); candidate.ALLOWED_KEYS=(); candidate.parse_env_file=lambda *args:{}
+        candidate.load_effective_config=lambda *args:{}
         old=sys.modules.get('candidate'); sys.modules['candidate']=candidate
         web=SOURCE.split("write_file /usr/local/lib/dnscomplex-web/app.py <<'PY'\n",1)[1].split('\nPY\n',1)[0]
         ns={'__name__':'fixture','__file__':str(self.root/'app.py')}
@@ -662,18 +692,42 @@ state_transaction_cmd 'config apply' callback
             self.assertTrue(directory.exists())
 
     def test_diagnostic_timeout_kills_owned_process_group(self):
-        web = SOURCE.split("write_file /usr/local/lib/dnscomplex-web/app.py <<'PY'\n",1)[1].split('\nPY\n',1)[0]
-        start = web.index('def run(args, timeout=120):')
-        end = web.index('\ndef shell_output', start)
-        ns = {'subprocess':subprocess,'os':os,'signal':signal,'time':time}
-        exec(web[start:end], ns)
+        app = web_module(self.root)
         marker = self.root / 'leaked'
         try:
-            result = ns['run'](['bash','-c',f'(sleep 1; touch "{marker}") & wait'], .05)
+            result = app.run(['bash','-c',f'(sleep 1; touch "{marker}") & wait'], .05)
         except subprocess.TimeoutExpired:
             self.fail('diagnostic timeout has no bounded group cleanup')
         self.assertFalse(result['ok'])
         time.sleep(1.1)
         self.assertFalse(marker.exists(), 'diagnostic descendant outlived timeout')
+
+    def test_scheduled_update_retries_only_before_submission(self):
+        mod = self.module()
+        mod.LOCK.parent.mkdir(parents=True)
+        mod.systemctl = lambda *args: ''
+        with mod.LOCK.open('w') as holder:
+            mod.LOCK.chmod(0o600)
+            fcntl.flock(holder, fcntl.LOCK_EX)
+            with self.assertRaises(BlockingIOError):
+                mod.submit('update-geosite', {})
+            with self.assertRaises(BlockingIOError):
+                mod.submit('update-geosite', {}, lock_timeout=0.02)
+            self.assertEqual(list(mod.OPERATIONS.iterdir()), [])
+
+            original_sleep = mod.time.sleep
+            def release_lock(_):
+                fcntl.flock(holder, fcntl.LOCK_UN)
+
+            try:
+                mod.time.sleep = release_lock
+                result = mod.submit('update-geosite', {}, lock_timeout=1)
+            finally:
+                mod.time.sleep = original_sleep
+
+        self.assertEqual(result['phase'], 'queued')
+        self.assertEqual(len(list(mod.OPERATIONS.iterdir())), 1)
+        with self.assertRaises(mod.OperationBusy):
+            mod.submit('update-geosite', {}, lock_timeout=1)
 
 if __name__ == '__main__': unittest.main()

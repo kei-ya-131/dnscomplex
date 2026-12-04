@@ -5,6 +5,7 @@ import base64
 import json
 from pathlib import Path
 import socket
+import shutil
 import subprocess
 import shlex
 import sys
@@ -68,6 +69,8 @@ class AdGuardAuthSafety(unittest.TestCase):
         self.assertNotIn(PASSWORD, self.target.read_text())
         self.assertEqual(data["http"]["address"], "127.0.0.1:3000")
         self.assertEqual(data["dns"]["port"], 53)
+        self.assertEqual(data["dns"]["upstream_dns"], ["tcp://127.0.0.1:1053"])
+        self.assertNotIn("$SINGBOX_DNS_PORT", self.target.read_text())
         self.assertEqual(self.target.stat().st_mode & 0o777, 0o600)
 
     def test_reinstall_and_runtime_preserve_independent_accounts(self):
@@ -91,29 +94,67 @@ class AdGuardAuthSafety(unittest.TestCase):
                 self.assertTrue(actual["user_rules"])
                 self.assertEqual(self.target.stat().st_mode & 0o777, 0o600)
 
-    def test_reinstall_preserves_custom_adguard_filter_policy(self):
-        data = self.good_render()
-        policy = {
-            "filters": [{"id": 97531, "name": "Local", "enabled": True,
-                         "url": "http://127.0.0.1:19345/local-filter.txt"}],
-            "whitelist_filters": [],
-            "user_rules": ["||blocked.lab.test^"],
-            "filtering": {"blocking_mode": "null_ip", "protection_enabled": True,
-                          "filtering_enabled": True},
-        }
-        data.update(policy)
+    def test_staged_runtime_preserves_accounts_with_upstream_and_fallback(self):
+        self.good_render()
+        users = [{"name": "owner", "password": HASH}, {"name": "operator", "password": HASH}]
+        live = yaml.safe_load(self.target.read_text())
+        live["users"] = users
+        self.target.write_text(config_yaml(live))
+        manager = self.root / "usr/local/sbin/dnscomplex"
+        config_source = self.root / "etc/dnscomplex/config.env"
+        for fallback in (False, True):
+            with self.subTest(fallback=fallback):
+                stage = self.root / ("stage-fallback" if fallback else "stage-upstream")
+                staged_config = stage / "etc/AdGuardHome/AdGuardHome.yaml"
+                staged_env = stage / "etc/dnscomplex/config.env"
+                staged_config.parent.mkdir(parents=True)
+                staged_env.parent.mkdir(parents=True)
+                staged_config.write_text(self.target.read_text())
+                staged_env.write_text(config_source.read_text())
+                shutil.copytree(config_source.parent / 'secrets', staged_env.parent / 'secrets')
+                config_helpers = Path('usr/local/lib/dnscomplex-config')
+                shutil.copytree(self.root / config_helpers, stage / config_helpers)
+                if fallback:
+                    staged = yaml.safe_load(staged_config.read_text())
+                    staged["dns"].pop("upstream_dns", None)
+                    staged_config.write_text(config_yaml(staged))
+                result = subprocess.run(
+                    ["bash", "-c", 'source "$1"; load_config; render_adguard_runtime', "_", str(manager)],
+                    env=dict(os.environ, DNSCOMPLEX_FS_ROOT=str(stage)), capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                actual = yaml.safe_load(staged_config.read_text())
+                self.assertEqual(actual["users"], users)
+                self.assertEqual(actual["dns"]["port"], 53)
+                self.assertEqual(staged_config.stat().st_mode & 0o777, 0o600)
+
+    def test_runtime_preserves_schema_35_sections_when_upstream_follows_bootstrap(self):
+        self.good_render()
+        data = yaml.safe_load(self.target.read_text())
+        data["schema_version"] = 35
+        upstream = data["dns"].pop("upstream_dns")
+        data["dns"]["upstream_dns"] = upstream
+        data["tls"] = {"enabled": False, "server_name": "fixture.invalid"}
+        data["querylog"] = {"enabled": True, "file_enabled": False}
+        data["statistics"] = {"enabled": True}
+        data["filtering"] = {"protection_enabled": True}
+        data["os"] = {"user": "", "group": ""}
         self.target.write_text(config_yaml(data))
-        after = self.good_render()
-        for field in ("filters", "whitelist_filters", "filtering"):
-            self.assertEqual(after[field], policy[field])
-        self.assertIn(policy["user_rules"][0], after["user_rules"])
-        self.assertTrue(any(rule.startswith("@@||") for rule in after["user_rules"]))
-        self.assertEqual(after["dns"]["port"], 53)
-        result = self.runtime()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        after_update = yaml.safe_load(self.target.read_text())
-        for field in policy:
-            self.assertEqual(after_update[field], after[field])
+
+        for missing_upstream in (False, True):
+            with self.subTest(missing_upstream=missing_upstream):
+                candidate = dict(data)
+                candidate["dns"] = dict(data["dns"])
+                if missing_upstream:
+                    candidate["dns"].pop("upstream_dns")
+                self.target.write_text(config_yaml(candidate))
+                result = self.runtime()
+
+                self.assertEqual(result.returncode, 0, result.stderr)
+                actual = yaml.safe_load(self.target.read_text())
+                self.assertEqual(actual["schema_version"], 35)
+                for key in ("tls", "querylog", "statistics", "filtering", "os"):
+                    self.assertEqual(actual[key], data[key], f"runtime dropped schema 35 root field {key}")
+                self.assertEqual(actual["dns"]["upstream_dns"], ["tcp://127.0.0.1:1053"])
 
     def test_runtime_repairs_legacy_empty_users(self):
         self.good_render()
@@ -287,6 +328,30 @@ validate_adguard_bootstrap_password
                 auth = '' if password is None else 'Authorization: Basic ' + base64.b64encode(('admin:' + password).encode()).decode() + '\r\n'
                 sock.sendall(('GET /control/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n' + auth + '\r\n').encode())
                 self.assertIn(expected, sock.recv(8192).split(b'\r\n', 1)[0])
+
+    def test_reinstall_preserves_custom_adguard_filter_policy(self):
+        data = self.good_render()
+        policy = {
+            "filters": [{"id": 97531, "name": "Local", "enabled": True,
+                         "url": "http://127.0.0.1:19345/local-filter.txt"}],
+            "whitelist_filters": [],
+            "user_rules": ["||blocked.lab.test^"],
+            "filtering": {"blocking_mode": "null_ip", "protection_enabled": True,
+                          "filtering_enabled": True},
+        }
+        data.update(policy)
+        self.target.write_text(config_yaml(data))
+        after = self.good_render()
+        for field in ("filters", "whitelist_filters", "filtering"):
+            self.assertEqual(after[field], policy[field])
+        self.assertIn(policy["user_rules"][0], after["user_rules"])
+        self.assertTrue(any(rule.startswith("@@||") for rule in after["user_rules"]))
+        self.assertEqual(after["dns"]["port"], 53)
+        result = self.runtime()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        after_update = yaml.safe_load(self.target.read_text())
+        for field in policy:
+            self.assertEqual(after_update[field], after[field])
 
 
 if __name__ == "__main__":

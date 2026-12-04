@@ -33,7 +33,12 @@ class Diagnostics(unittest.TestCase):
 CONFIG="$FS_ROOT/config.env"
 XRAY_LISTEN_HOST=127.0.0.1; XRAY_AI_SOCKS_PORT=1081; XRAY_CN_SOCKS_PORT=1082
 render_xray_config_cmd() { printf changed >"$FS_ROOT/usr/local/etc/xray/config.json"; }
-xray_test_config_file() { [[ -s "$1" ]] && [[ $(stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1") == 600 ]]; }
+xray_test_config_file() {
+  local mode
+  [[ -s "$1" ]] || return 1
+  if ! mode=$(stat -c '%a' "$1" 2>/dev/null); then mode=$(stat -f '%Lp' "$1"); fi
+  [[ "$mode" == 600 ]]
+}
 systemctl() { [[ "${INACTIVE:-0}" == 0 ]]; }
 curl() { printf '%s\n' "$2" >>"$FS_ROOT/probes"; [[ "${CURL_FAIL:-0}" == 0 ]]; }
 '''
@@ -83,15 +88,47 @@ if test_cmd; then exit 0; else exit $?; fi
         self.assertTrue('每日保守更新 Debian' not in mod.HTML)
         self.assertTrue('更新域名／geosite／SRS' in mod.HTML)
 
+    def test_summary_uses_profile_evidence_independently_of_service_state(self):
+        mod = web_module(self.root)
+        mod.parse_config = lambda: {'AI_EGRESS_MODE': 'ipsec', 'CN_EGRESS_MODE': 'ipsec'}
+        mod.ops_health = lambda: {'status': 'unhealthy', 'sampled_at': 123,
+            'checks': [{'name': name, 'status': status, 'detail': detail} for name, status, detail in (
+                ('ai-ipsec-selected-egress', 'ok', ''),
+                ('cn-ipsec-selected-egress', 'ok', ''),
+                ('ai-ipsec-dataplane-probe', 'ok', 'proof=fresh gate=open'),
+                ('cn-ipsec-dataplane-probe', 'fail', 'proof=stale gate=closed'),
+                ('default-ipv4-connectivity', 'ok', ''),
+            )]}
+        mod.shell_output = lambda *_: self.fail('summary performed a live probe')
+        data = mod.ui_summary()
+        by_name = {item['name']: item for item in data['profiles']}
+        self.assertEqual(data['sampled_at'], 123)
+        self.assertEqual(by_name['AI']['state'], 'ok')
+        self.assertEqual(by_name['CN']['state'], 'bad')
+        self.assertEqual(by_name['Default']['state'], 'ok')
+        self.assertTrue(any('CN' in item['title'] for item in data['warnings']))
+
+    def test_xray_service_active_without_traffic_evidence_is_unknown(self):
+        mod = web_module(self.root)
+        mod.parse_config = lambda: {'AI_EGRESS_MODE': 'xray'}
+        mod.ops_health = lambda: {'status': 'healthy', 'sampled_at': 123,
+                                 'checks': [{'name': 'ai-xray-selected-egress', 'status': 'ok'}]}
+        mod.shell_output = lambda *_: self.fail('summary performed a live probe')
+        ai = mod.ui_summary()['profiles'][0]
+        self.assertEqual(ai['state'], 'unknown')
+        self.assertEqual(ai['traffic_evidence'], 'unknown')
+
 class BrowserJS(unittest.TestCase):
     def js(self, body):
         harness = r'''
 const assert = require('node:assert/strict');
 const nodes = new Map(); const buttons = [{disabled:false}, {disabled:true}];
-function node(id) { if (!nodes.has(id)) nodes.set(id,{id,value:'',textContent:'',innerHTML:'',dataset:{},classList:{contains:()=>false},getAttribute:k=>k==='data-config-key'?'AI_EGRESS_MODE':null}); return nodes.get(id); }
+function node(id) { if (!nodes.has(id)) nodes.set(id,{id,value:'',textContent:'',innerHTML:'',dataset:{},classList:{contains:()=>false,toggle:()=>{}},getAttribute:k=>k==='data-config-key'?'AI_EGRESS_MODE':null}); return nodes.get(id); }
 node('configGroups').dataset.loaded='1';
 const listeners = {};
 global.document = {getElementById:node,querySelectorAll:selector=>selector==='button'?buttons:selector==='[data-config-key]'?[node('cfg_AI_EGRESS_MODE')]:[],addEventListener:(name,cb)=>listeners[name]=cb};
+global.window = {addEventListener:(name,cb)=>listeners[name]=cb};
+global.location = {hash:''};
 const storage = new Map(); global.localStorage = {setItem:(k,v)=>storage.set(k,v),getItem:k=>storage.get(k),removeItem:k=>storage.delete(k)};
 for (const id of ['aiEgressMode','cnEgressMode','aiXrayUri','cnXrayUri','aiXrayJson','cnXrayJson','webPassword']) global[id]=node(id);
 global.setTimeout = callback => { callback(); return 1; };
@@ -99,6 +136,31 @@ global.setTimeout = callback => { callback(); return 1; };
         script = harness+JS+'\n(async()=>{\n'+body+'\n})().catch(err=>{console.error(err); process.exitCode=1});'
         result = subprocess.run(['node','-e',script],text=True,capture_output=True)
         self.assertEqual(result.returncode,0,result.stderr)
+
+    def test_unavailable_health_does_not_show_all_checks_normal(self):
+        self.js('''for (const value of [{status:'unhealthy'}, {status:'unknown',checks:[]}, {status:'healthy', checks:[]}]) {
+  renderOpsHealth(value);
+  const html=node('opsHealth').innerHTML;
+  assert.doesNotMatch(html, /summary-card ok|所有核心檢查暫時正常/);
+}
+renderOpsHealth({status:'healthy',checks:[{name:'cn-ipsec-dataplane-probe',status:'ok'}]});
+assert.match(node('opsHealth').innerHTML, /summary-card ok/);''')
+
+    def test_summary_network_error_is_visible_in_overview(self):
+        self.js('''api=async()=>{throw Error('connection lost');};
+await loadUiSummary();
+assert.match(node('summaryState').textContent, /無法讀取/);
+assert.doesNotMatch(node('summaryState').textContent, /正常/);''')
+
+    def test_tabs_only_load_their_data_and_dns_feedback_stays_in_panel(self):
+        self.js('''const calls=[];
+loadUiSummary=async()=>calls.push('summary'); loadOpsHealth=async()=>calls.push('health');
+loadConfig=async()=>calls.push('config'); loadConnections=async()=>calls.push('connections');
+loadSoakStatus=loadStatus=loadTraffic=loadDomains=loadMetrics=async()=>calls.push('extra');
+node('dns').classList.contains=()=>true;
+await refreshAll('overview'); assert.deepEqual(calls,['summary','health']);
+await refreshAll('connections'); assert.deepEqual(calls,['summary','health','connections']);
+assert.equal(activeOutputTarget(),'dnsOutput');''')
     def test_duplicate_click_does_not_submit_and_original_button_state_restored(self):
         self.js('''let release; let calls=0;
 const first=runWithOutput('output',()=>{calls++;return new Promise(resolve=>release=resolve)});
@@ -132,7 +194,19 @@ node('cfg_AI_EGRESS_MODE').value='xray'; listeners.input({target:node('cfg_AI_EG
 await saveConfig(); assert.equal(stored.AI_EGRESS_MODE,'xray');
 aiEgressMode.value='ipsec'; listeners.change({target:aiEgressMode}); await applyEgress('ai');
 assert.equal(stored.AI_EGRESS_MODE,'ipsec'); assert.equal(node('cfg_AI_EGRESS_MODE').value,'ipsec');
-await saveConfig(); assert.equal(stored.AI_EGRESS_MODE,'ipsec'); assert.deepEqual(saves,['xray','ipsec']);''')
+await saveConfig(); assert.equal(stored.AI_EGRESS_MODE,'ipsec'); assert.deepEqual(saves,['xray']);''')
+
+    def test_pending_edit_is_not_overwritten_or_saved_after_remote_same_field_change(self):
+        self.js('''let posts=0; let loaded='ipsec'; let etag='first';
+api=async(path,opts)=>{
+  if(opts?.method==='POST') {posts++; return {ok:true};}
+  configEtag=etag; return {AI_EGRESS_MODE:loaded};
+};
+await loadConfig(); const field=node('cfg_AI_EGRESS_MODE');
+field.value='user choice'; listeners.input({target:field});
+loaded='xray'; etag='second'; await loadConfig();
+await saveConfig(); assert.equal(posts,0); assert.equal(field.value,'user choice');
+assert.match(node('configOutput').textContent,/編輯後已更新/);''')
     def test_review_r1_failed_pending_and_after_submit_edits_remain_unsubmitted(self):
         self.js('''let release; const field=node('cfg_AI_EGRESS_MODE');
 refreshAll=loadConfig;
@@ -165,5 +239,45 @@ assert.equal(storage.get('dnscomplexOperation'),id); assert.equal(posts,1);
 assert.ok(node('output').textContent.includes('重新登入')); assert.ok(!node('output').textContent.includes('操作失敗'));
 assert.deepEqual([...storage.entries()],[['dnscomplexOperation',id]]);
 authenticated=true; const result=await pollOperation(id); assert.equal(result.phase,'committed'); assert.equal(posts,1); assert.equal(storage.size,0);''')
+
+    def test_lost_initial_reply_retains_id_and_uses_read_only_status(self):
+        self.js('''let posts=0;
+fetch=async(path,opts)=>{
+  if(opts?.method==='POST') {
+    posts++; assert.match(opts.headers['Idempotency-Key'],/^[a-f0-9]{32}$/);
+    assert.equal(storage.get('dnscomplexOperation'),opts.headers['Idempotency-Key']);
+    throw Error('connection reset');
+  }
+  assert.match(path,/^\/api\/operations\/[a-f0-9]{32}$/);
+  return {ok:true,status:200,json:async()=>({ok:true,phase:'committed'})};
+};
+await runWithOutput('output',()=>api('/api/rules/domain',{method:'POST',body:'{}'}));
+const id=storage.get('dnscomplexOperation'); assert.match(id,/^[a-f0-9]{32}$/);
+assert.match(node('output').textContent,/待確認/);
+assert.equal((await pollOperation(id)).phase,'committed'); assert.equal(posts,1);''')
+
+    def test_resumed_config_operation_shows_apply_and_recovery_status_at_save_panel(self):
+        self.js('''const id='a'.repeat(32); let requests=0;
+storage.set('dnscomplexOperation',id);
+fetch=async(path,opts)=>{
+ assert.equal(path,'/api/operations/'+id); assert.equal(opts,undefined);
+ if(requests===1) assert.match(node('configOutput').textContent,/處理中.*套用/);
+ if(requests===2) assert.match(node('configOutput').textContent,/正在恢復/);
+ const phases=['applying','recovering','rolled-back']; const phase=phases[requests++];
+ return {ok:true,status:200,json:async()=>({operation_id:id,action:'config',phase,ok:phase==='rolled-back'?false:null})};
+};
+await runWithOutput('output',()=>pollOperation(id),true);
+assert.equal(requests,3); assert.match(node('configOutput').textContent,/失敗已回復/);
+assert.equal(storage.size,0);''')
+
+    def test_resumed_config_disconnection_replaces_stale_save_panel_progress(self):
+        self.js('''const id='a'.repeat(32); let requests=0;
+storage.set('dnscomplexOperation',id);
+fetch=async()=> ++requests===1
+ ? {ok:true,json:async()=>({operation_id:id,action:'config',phase:'applying',ok:null})}
+ : {ok:false,status:503};
+await runWithOutput('output',()=>pollOperation(id),true);
+assert.match(node('configOutput').textContent,/操作結果待確認/);
+assert.equal(storage.get('dnscomplexOperation'),id);''')
 
 if __name__ == '__main__': unittest.main()

@@ -2,13 +2,15 @@
 """Real emitted transaction/functions, isolated filesystem and command boundaries."""
 import json
 import os
+import re
 import shlex
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
 
-SOURCE = (Path(__file__).resolve().parents[1] / 'install.sh').read_text()
+INSTALLER = Path(__file__).resolve().parents[1] / 'install.sh'
+SOURCE = INSTALLER.read_text()
 MANAGER = SOURCE.split("<<'MANAGER'\n", 1)[1].split('\nMANAGER\n', 1)[0]
 
 
@@ -32,6 +34,10 @@ if [[ "${1:-}" == ipsec-ready || "${1:-}" == routes ]]; then
   step=$1; [[ "$step" != ipsec-ready ]] || step=ready
   printf '%s\n' "$step" >>"$EVENTS"
   [[ "$step" != "$FAIL" ]] || exit 41
+  exit 0
+fi
+if [[ "${1:-}" == fix && "${MOCK_CONFIG_FIX:-}" == 1 ]]; then
+  printf 'reconcile\n' >>"$EVENTS"
   exit 0
 fi
 ''' + 'source ' + shlex.quote(str(self.manager)) + '\n' + script)
@@ -152,6 +158,20 @@ if write_nftables_runtime_cmd; then exit 0; else exit $?; fi
             self.assertEqual(result.returncode, 41 if stage == 'render' else 42, result.stderr)
             self.assertFalse(self.events.exists())
 
+    def test_full_repair_can_validate_nftables_without_starting_routing_early(self):
+        self.config.write_text('WAN_IFACE=eth0\nDEPLOY_MODE=routeros-policy\n'
+                               'LAN_CLIENT_IPV4_CIDR=192.168.50.0/24\nLINUX_LAN_IPV4=192.168.50.200\n')
+        result = self.shell(r'''
+load_config
+need_root() { :; }; lan_alias_close_cmd() { :; }
+nft() { printf 'validate\n' >>"$EVENTS"; }
+systemctl() { printf '%s:%s\n' "$1" "$2" >>"$EVENTS"; }
+write_nftables_runtime_cmd --defer-restart
+write_nftables_runtime_cmd
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.events.read_text().splitlines(), ['validate', 'validate', 'restart:nftables'])
+
     def test_singbox_check_failure_does_not_install_or_reload(self):
         config = self.root / 'etc/sing-box/config.json'
         config.parent.mkdir(parents=True)
@@ -167,6 +187,29 @@ if write_singbox_egress_cmd; then exit 0; else exit $?; fi
         self.assertEqual(result.returncode, 42, result.stderr)
         self.assertFalse(self.events.exists())
         self.assertEqual(config.read_text(), 'before')
+
+    def test_full_reconcile_updates_live_socks_without_replacing_other_inbounds(self):
+        config = self.root / 'etc/sing-box/config.json'
+        config.parent.mkdir(parents=True)
+        other_inbound = {'tag': 'http-in', 'listen': '127.0.0.1', 'listen_port': 8080}
+        config.write_text(json.dumps({
+            'inbounds': [{'tag': 'socks-in', 'listen': '192.168.5.15', 'listen_port': 10800}, other_inbound],
+            'route': {'rules': [{'action': 'route', 'rule_set': 'geosite-ai-support', 'outbound': 'ai-ipsec'}]},
+        }))
+        result = self.shell(r'''
+need_root() { :; }; lan_alias_close_cmd() { :; }
+profile_outbound_tag() { printf '%s-xray\n' "$1"; }
+sing-box() { :; }
+SINGBOX_SOCKS_LISTEN=192.0.2.20
+SINGBOX_SOCKS_PORT=10800
+write_singbox_egress_cmd --sync-socks
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        runtime = json.loads(config.read_text())
+        self.assertEqual(runtime['inbounds'], [
+            {'tag': 'socks-in', 'listen': '192.0.2.20', 'listen_port': 10800}, other_inbound,
+        ])
+        self.assertEqual(runtime['route']['rules'][0]['outbound'], 'ai-xray')
 
     def test_candidate_callbacks_stop_when_config_write_fails(self):
         for name, args in [('set_egress_candidate_cmd', 'ai ipsec'),
@@ -189,6 +232,55 @@ if write_config_cmd; then exit 0; else exit $?; fi
 ''')
         self.assertEqual(result.returncode, 45, result.stderr)
         self.assertEqual(self.config.read_text(), before)
+
+    def test_config_apply_checks_and_publishes_changed_dns_upstream_before_reconcile(self):
+        render = subprocess.run(
+            ['bash', str(INSTALLER), '--dry-run', '--yes', '--config',
+             str(INSTALLER.parent / 'examples/routeros-policy.config.env')],
+            env=dict(os.environ, DNSCOMPLEX_ROOT=str(self.root)), capture_output=True, text=True,
+        )
+        self.assertEqual(render.returncode, 0, render.stderr)
+        live = self.root / 'etc/smartdns/smartdns.conf'
+        legacy_cache = self.root / 'var/lib/smartdns/dnscomplex.cache'
+        legacy_cache.parent.mkdir(parents=True, exist_ok=True)
+        legacy_cache.write_bytes(b'old upstream cache')
+        old_runtime = (
+            'cache-size 32768\n'
+            'cache-file /var/lib/smartdns/dnscomplex.cache\n'
+            'server 192.0.2.53\n'
+            'server-tls tls://192.0.2.54 -group ai -exclude-default-group\n'
+            'server 192.0.2.55 -group cn -exclude-default-group\n'
+        )
+        new_runtime = old_runtime.replace('server 192.0.2.53\n', '') + 'server 198.51.100.10:53\n'
+        old = "DEFAULT_DNS_UPSTREAMS='192.0.2.53'\n"
+        new = "DEFAULT_DNS_UPSTREAMS='198.51.100.10:53'\n"
+        candidate = self.root / 'config.candidate'
+        candidate.write_text(new)
+        for check_status in (0, 42):
+            with self.subTest(check_status=check_status):
+                self.config.write_text(old)
+                live.write_text(old_runtime)
+                self.events.unlink(missing_ok=True)
+                result = self.shell(r'''
+validate_smartdns_config_cmd() {
+  grep -Fxq 'server 198.51.100.10:53' "$1" || return 41
+  printf 'check\n' >>"$EVENTS"
+  return "$CHECK_RC"
+}
+if apply_config_candidate_cmd "$CANDIDATE"; then exit 0; else exit $?; fi
+''', MOCK_CONFIG_FIX='1', CHECK_RC=str(check_status), CANDIDATE=str(candidate))
+                self.assertEqual(result.returncode, check_status, result.stderr)
+                self.assertEqual(self.config.read_text(), new if check_status == 0 else old)
+                actual = live.read_text()
+                if check_status == 0:
+                    cache_path = re.search(r'^cache-file /var/lib/smartdns/dnscomplex\.cache-[0-9a-f]{64}$',
+                                           actual, re.MULTILINE)
+                    self.assertIsNotNone(cache_path, 'changed upstream reused old SmartDNS cache')
+                    actual = actual.replace(cache_path[0], 'cache-file /var/lib/smartdns/dnscomplex.cache')
+                self.assertEqual(actual, new_runtime if check_status == 0 else old_runtime)
+                self.assertEqual(legacy_cache.read_bytes(), b'old upstream cache')
+                self.assertEqual(self.events.read_text() if self.events.exists() else '',
+                                 'check\nreconcile\n' if check_status == 0 else 'check\n')
 
     def test_tampered_archive_is_retained_and_never_restored(self):
         result = self.transaction(r'''

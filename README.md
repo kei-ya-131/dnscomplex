@@ -21,7 +21,7 @@
   - `vlan-gateway`: transit/LAN VLAN mode
 - Included example config: `examples/routeros-policy.config.env`
 
-Current version: **v0.3.3**. See the [v0.3.3 release and upgrade notes](docs/releases/v0.3.3.md), the [v0.3.2 release notes](docs/releases/v0.3.2.md), and the [v0.3.1 security notes](docs/releases/v0.3.1.md).
+Current version: **v0.4.0**. See the [release and upgrade notes](docs/releases/v0.4.0.md).
 
 ## Repository Layout
 
@@ -72,22 +72,27 @@ dnscomplex routeros-print
 dnscomplex metrics-sample
 dnscomplex soak --duration 60 --clients 50 --dns-qps 20 --profiles ai,cn,default
 dnscomplex validate-config /etc/dnscomplex/config.env
-dnscomplex render-config --redacted
-sudo dnscomplex update-software --allow-unverified-release-assets --channel stable
+dnscomplex render-config
+dnscomplex update-software --channel stable
+dnscomplex update-software --channel pinned --version v1.2.3
 dnscomplex support-bundle --include-logs standard
 ```
 
 Default service endpoints:
 
-- Web UI: `http://<vm-ip>:8088`
+- Web UI: `https://<management-ip>:8443`
 - AdGuard Home: open the **AdGuard** tab in the Web UI and sign in with an AdGuard account. The embedded interface shares the management page's browser origin and uses a separate login session. Direct access to `127.0.0.1:3000` is also available through the existing SOCKS/VPN management path. On a new installation or a legacy installation with no users, username `admin` starts with the current `DNSCOMPLEX_WEB_PASSWORD` (8–72 UTF-8 bytes, as required for initialization). Existing AdGuard accounts and password hashes are preserved on reinstall and runtime updates; their independent passwords do not constrain the web password. Later dnscomplex password changes do not reset AdGuard.
 - Metrics and RouterOS health probe: `http://<vm-ip>:9108/metrics`
 - Health probe JSON: `http://<vm-ip>:9108/healthz`
 - SOCKS in `routeros-policy` mode: `<vm-ip>:10800` (the configured LAN address only)
 
-HTTP management remains available on the trusted LAN and through SOCKS. HTTP credentials and cookies are unencrypted on the LAN hop after the VPN exits; this is an accepted deployment risk, not a transport-security fix. Keep these listeners off the public Internet.
+Before using the Web UI, set `DNSCOMPLEX_WEB_ACCESS_CIDRS` to trusted management client addresses or networks. The default Caddy proxy uses an internal CA. Export its public root from the VM console, verify it through that trusted path, and install it on the management client before logging in. The managed service stores this public root at `/var/lib/dnscomplex-web-tls/caddy/pki/authorities/local/root.crt`. Port `8088` is the private loopback upstream. For a LAN listener, the legacy address redirects browser navigation to HTTPS and does not accept login or API writes.
 
-Metrics HTTP endpoints and the dashboard read a cached sample instead of launching host probes per request. The existing sampler runs 15 seconds after its preceding run finishes; missing, invalid or over-60-second-old snapshots return unavailable. Incomplete collection is marked with `collection_complete` / `dnscomplex_collection_complete`; `/healthz` fails closed for incomplete data. A fresh `degraded` health result retains the existing successful health-probe status.
+Installation and configuration updates migrate saved IPsec credentials, Xray URI/JSON values and the bootstrap Web password into owner-only immutable files in `/etc/dnscomplex/secrets`. `config.env` stores `secret://FIELD/ID` references. Existing literal inputs remain supported and migration requires no re-entry. `render-config --raw` exposes these saved references, while normal exports mask sensitive fields. A private `backup` archive includes the references and secret files together. Restore that complete archive with the matching release when recovering or downgrading. Older installers do not resolve the new references, so a standalone exported `config.env` cannot be used to downgrade.
+
+Set `DNSCOMPLEX_WEB_TLS_MODE=external` when retaining the dedicated PureVPN HTTPS relay or another trusted reverse proxy. Set its upstream to `127.0.0.1:<DNSCOMPLEX_WEB_PORT>`, preserve the configured HTTPS authority, and set `X-Forwarded-Proto` to `https` at the proxy. Verify TLS access with the VM console available before changing the old listener. Preserve the existing relay and credentials in the migration snapshot.
+
+Metrics HTTP endpoints and the dashboard read cached health and readiness data. See the validation guide for probe budgets and cache expiry.
 
 AdGuard passwords are stored as BCrypt hashes in `/etc/AdGuardHome/AdGuardHome.yaml` (mode `0600`). For an independent password reset, follow [AdGuard's password-reset procedure](https://github.com/AdguardTeam/AdGuardHome/wiki/Configuration#password-reset): stop AdGuard first, replace only the intended user's hash using a local BCrypt tool, and restart. Do not use an online hash generator or paste passwords into command arguments.
 

@@ -2,7 +2,7 @@
 set -euo pipefail
 IFS=$'\n\t'
 
-DNSCOMPLEX_VERSION="0.3.3"
+DNSCOMPLEX_VERSION="0.4.0"
 DNSCOMPLEX_ROOT="${DNSCOMPLEX_ROOT:-}"
 CONFIG_PATH=""
 DRY_RUN=0
@@ -91,7 +91,7 @@ Usage:
 
 Options:
   --config FILE  Load shell-style environment variables from FILE.
-  --dry-run      Render all managed files under DNSCOMPLEX_ROOT and skip system changes.
+  --dry-run      Render into DNSCOMPLEX_ROOT or a new private temporary directory.
   --yes          Accept prompts where defaults are available.
   --help         Show this help.
 
@@ -115,6 +115,7 @@ Optional variables:
   LOCAL_DOMAIN_IPV6_POLICY=ipv4_only|allow
   SINGBOX_DNS_LISTEN SINGBOX_DNS_PORT SINGBOX_LOG_LEVEL=trace|debug|info|warn|error
   DNSCOMPLEX_WEB_LISTEN DNSCOMPLEX_WEB_PORT DNSCOMPLEX_WEB_PASSWORD DNSCOMPLEX_UPDATE_TIME
+  DNSCOMPLEX_WEB_TLS_MODE DNSCOMPLEX_WEB_HTTPS_PORT DNSCOMPLEX_WEB_ACCESS_CIDRS
   DNSCOMPLEX_NFTSET_REFRESH_INTERVAL DNSCOMPLEX_NFTSET_REFRESH_TIMEOUT
   IPSEC_TCP_MSS DNSCOMPLEX_IPSEC_BOOT_TIMEOUT
   DEFAULT_DNS_UPSTREAMS DEFAULT_DNS_STRATEGY AI_DNS_UPSTREAMS CN_DNS_UPSTREAMS
@@ -221,6 +222,285 @@ parse_args() {
     esac
     shift
   done
+  if [[ "$DRY_RUN" == 1 ]]; then
+    if [[ -z "$DNSCOMPLEX_ROOT" ]]; then
+      DNSCOMPLEX_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/dnscomplex-dry-run.XXXXXX") || return $?
+    elif [[ "$DNSCOMPLEX_ROOT" != /* || "$DNSCOMPLEX_ROOT" == */../* || "$DNSCOMPLEX_ROOT" == */.. ||
+              "$DNSCOMPLEX_ROOT" -ef / ]]; then
+      die "dry-run output must be an absolute path outside the live root"
+    fi
+  fi
+}
+
+secret_store_code() {
+  cat <<'DNSCOMPLEX_SECRET_MODULE'
+#!/usr/bin/env python3
+"""Local immutable secret references for dnscomplex configuration and recovery."""
+import argparse
+import hmac
+import os
+from pathlib import Path
+import re
+import secrets
+import shlex
+import stat
+import sys
+import tempfile
+
+
+SECRET_KEYS = frozenset({
+    'AI_IPSEC_USERNAME', 'AI_IPSEC_PASSWORD', 'CN_IPSEC_USERNAME',
+    'CN_IPSEC_PASSWORD', 'DNSCOMPLEX_WEB_PASSWORD', 'AI_XRAY_URI',
+    'CN_XRAY_URI', 'AI_XRAY_OUTBOUND_JSON', 'CN_XRAY_OUTBOUND_JSON',
+})
+REFERENCE = re.compile(r'secret://([A-Z][A-Z0-9_]*)/([a-f0-9]{32})\Z')
+MAX_SECRET_BYTES = 1024 * 1024
+MAX_CONFIG_BYTES = 2 * 1024 * 1024
+
+
+class SecretError(ValueError):
+    """Messages identify the invalid field or boundary, never secret values."""
+
+
+def parse_literal_config(text):
+    lexer = shlex.shlex(text, posix=True)
+    lexer.whitespace_split = True
+    result = {}
+    try:
+        for token in lexer:
+            key, separator, value = token.partition('=')
+            if not separator or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', key):
+                raise SecretError('configuration contains an invalid assignment')
+            result[key] = value
+    except ValueError:
+        raise SecretError('configuration contains invalid literal quoting') from None
+    return result
+
+
+def _read_config_text(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as source:
+            info = os.fstat(source.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_CONFIG_BYTES:
+                raise SecretError('configuration must be a bounded regular file')
+            text = source.read(MAX_CONFIG_BYTES + 1)
+        if len(text) > MAX_CONFIG_BYTES:
+            raise SecretError('configuration exceeds the size limit')
+        return text.decode('utf-8')
+    except (OSError, UnicodeError):
+        raise SecretError('configuration cannot be safely read') from None
+
+
+def read_config(path):
+    return parse_literal_config(_read_config_text(path))
+
+def _store_directory(path, *, create=False):
+    path = Path(path)
+    try:
+        if create:
+            path.mkdir(mode=0o700, parents=False, exist_ok=True)
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        info = os.fstat(fd)
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077):
+            os.close(fd)
+            raise SecretError('secret store must be an owner-only directory')
+        return fd
+    except OSError:
+        raise SecretError('secret store cannot be safely opened') from None
+
+
+def _reference(key, value):
+    match = REFERENCE.fullmatch(value) if isinstance(value, str) else None
+    if not match or match[1] != key or key not in SECRET_KEYS:
+        raise SecretError('secret reference does not match its field')
+    return f'{key}-{match[2]}.secret'
+
+
+def resolve_value(store, key, value):
+    if not isinstance(value, str):
+        raise SecretError('secret must be literal text')
+    if not value.startswith('secret://'):
+        return value
+    filename = _reference(key, value)
+    directory = _store_directory(store)
+    try:
+        fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        with os.fdopen(fd, 'rb') as source:
+            info = os.fstat(source.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or
+                    info.st_mode & 0o077 or info.st_nlink != 1 or info.st_size > MAX_SECRET_BYTES):
+                raise SecretError('secret must be an owned private regular file')
+            raw = source.read(MAX_SECRET_BYTES + 1)
+        if len(raw) > MAX_SECRET_BYTES or b'\0' in raw:
+            raise SecretError('secret content exceeds its format boundary')
+        return raw.decode('utf-8')
+    except (OSError, UnicodeError):
+        raise SecretError('secret reference cannot be safely resolved') from None
+    finally:
+        os.close(directory)
+
+
+def resolve_config(values, store):
+    return {key: resolve_value(store, key, value) if key in SECRET_KEYS else value
+            for key, value in values.items()}
+
+
+def persist_value(store, key, value, previous=''):
+    if key not in SECRET_KEYS or not isinstance(value, str):
+        raise SecretError('unsupported secret field')
+    if value.startswith('secret://'):
+        resolve_value(store, key, value)
+        return value
+    raw = value.encode('utf-8')
+    if len(raw) > MAX_SECRET_BYTES or b'\0' in raw:
+        raise SecretError('secret content exceeds its format boundary')
+    if not value:
+        return ''
+    if previous.startswith('secret://'):
+        old = resolve_value(store, key, previous)
+        if hmac.compare_digest(raw, old.encode('utf-8')):
+            return previous
+    directory = _store_directory(store, create=True)
+    try:
+        identity = secrets.token_hex(16)
+        reference = f'secret://{key}/{identity}'
+        filename = _reference(key, reference)
+        fd = os.open(filename, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600,
+                     dir_fd=directory)
+        try:
+            with os.fdopen(fd, 'wb') as destination:
+                destination.write(raw)
+                destination.flush()
+                os.fsync(destination.fileno())
+            os.fsync(directory)
+        except BaseException:
+            os.unlink(filename, dir_fd=directory)
+            raise
+        return reference
+    except OSError:
+        raise SecretError('secret could not be privately persisted') from None
+    finally:
+        os.close(directory)
+
+
+def migrate_config(config, store, previous=None):
+    config = Path(config)
+    text = _read_config_text(config)
+    values = parse_literal_config(text)
+    old = read_config(previous) if previous is not None and Path(previous).exists() else {}
+    temporary = None
+    published = False
+    created = []
+    try:
+        for key in SECRET_KEYS.intersection(values):
+            original = values[key]
+            reference = persist_value(store, key, original, old.get(key, ''))
+            if reference and not original.startswith('secret://') and reference != old.get(key):
+                created.append(_reference(key, reference))
+            values[key] = reference
+        lines = text.splitlines(keepends=True)
+        rewritten = []
+        index = 0
+        while index < len(lines):
+            block = lines[index]
+            match = re.match(r'([A-Za-z_][A-Za-z0-9_]*)=', block)
+            index += 1
+            if match:
+                while True:
+                    try:
+                        shlex.split(block, comments=True)
+                        break
+                    except ValueError:
+                        if index >= len(lines):
+                            raise SecretError('configuration contains invalid literal quoting') from None
+                        block += lines[index]
+                        index += 1
+                key = match[1]
+                if key in SECRET_KEYS:
+                    value = values[key].replace("'", "'\\''")
+                    block = f"{key}='{value}'\n"
+            rewritten.append(block)
+        fd, temporary = tempfile.mkstemp(dir=config.parent, prefix='.secret-config-')
+        with os.fdopen(fd, 'w', encoding='utf-8') as destination:
+            destination.write(''.join(rewritten))
+            destination.flush()
+            os.fsync(destination.fileno())
+        os.replace(temporary, config)
+        published = True
+        parent = os.open(config.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(parent)
+        finally:
+            os.close(parent)
+    finally:
+        if temporary is not None:
+            Path(temporary).unlink(missing_ok=True)
+        if created and not published:
+            directory = _store_directory(store)
+            try:
+                for filename in created:
+                    os.unlink(filename, dir_fd=directory)
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('command', choices=('migrate', 'resolve-shell'))
+    parser.add_argument('--store', required=True)
+    parser.add_argument('--config')
+    parser.add_argument('--previous')
+    args = parser.parse_args()
+    try:
+        if args.command == 'migrate':
+            if not args.config:
+                raise SecretError('configuration path is required')
+            migrate_config(args.config, args.store, args.previous)
+        else:
+            parts = sys.stdin.buffer.read(MAX_CONFIG_BYTES + 1).split(b'\0')
+            if len(parts) % 2 != 1 or parts[-1] != b'':
+                raise SecretError('invalid secret input framing')
+            values = {}
+            for index in range(0, len(parts) - 1, 2):
+                key, value = parts[index].decode('ascii'), parts[index + 1].decode('utf-8')
+                if key not in SECRET_KEYS or key in values:
+                    raise SecretError('invalid secret input field')
+                values[key] = value
+            resolved = resolve_config(values, args.store)
+            for key, value in resolved.items():
+                print(f'{key}={shlex.quote(value)}')
+    except (SecretError, OSError, UnicodeError):
+        print('secret configuration unavailable or unsafe', file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
+DNSCOMPLEX_SECRET_MODULE
+}
+
+secret_store_cmd() {
+  python3 -c "$(secret_store_code)" "$@"
+}
+
+resolve_config_secret_values() {
+  local store=$1 name resolved needs_resolution=0
+  local -a names=(AI_IPSEC_USERNAME AI_IPSEC_PASSWORD CN_IPSEC_USERNAME CN_IPSEC_PASSWORD
+    DNSCOMPLEX_WEB_PASSWORD AI_XRAY_URI CN_XRAY_URI AI_XRAY_OUTBOUND_JSON CN_XRAY_OUTBOUND_JSON)
+  for name in "${names[@]}"; do
+    export -n "$name"
+    [[ "${!name:-}" != secret://* ]] || needs_resolution=1
+  done
+  ((needs_resolution == 1)) || return 0
+  resolved=$(
+    for name in "${names[@]}"; do printf '%s\0%s\0' "$name" "${!name:-}"; done |
+      secret_store_cmd resolve-shell --store "$store"
+  ) || return $?
+  # Only fixed field names and shlex-quoted literals are emitted by the helper.
+  eval "$resolved"
 }
 
 load_config() {
@@ -231,6 +511,7 @@ load_config() {
     # shellcheck disable=SC1090
     . "$CONFIG_PATH"
     set +a
+    resolve_config_secret_values "$(dirname "$CONFIG_PATH")/secrets" || die "cannot resolve saved secrets"
   fi
   DNSCOMPLEX_VERSION=$installer_version
 
@@ -297,6 +578,9 @@ load_config() {
   : "${SINGBOX_LOG_LEVEL:=warn}"
   : "${DNSCOMPLEX_WEB_LISTEN:=$(default_web_listen)}"
   : "${DNSCOMPLEX_WEB_PORT:=8088}"
+  : "${DNSCOMPLEX_WEB_HTTPS_PORT:=8443}"
+  : "${DNSCOMPLEX_WEB_TLS_MODE:=managed}"
+  : "${DNSCOMPLEX_WEB_ACCESS_CIDRS:=}"
   : "${DNSCOMPLEX_WEB_PASSWORD:=$(generate_web_password)}"
   : "${DNSCOMPLEX_METRICS_LISTEN:=0.0.0.0}"
   : "${DNSCOMPLEX_METRICS_PORT:=9108}"
@@ -452,6 +736,87 @@ validate_config() {
   validate_egress_profile_values || die "invalid egress profile marks or routing tables"
 }
 
+ensure_adguard_auth_dependencies() {
+  [[ "$DRY_RUN" == "1" ]] && return 0
+  if ! python3 -c 'import bcrypt, yaml' >/dev/null 2>&1; then
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update || die "unable to refresh Debian package metadata for AdGuard authentication dependencies"
+    apt-get install -y python3-bcrypt python3-yaml || die "unable to install AdGuard authentication validation dependencies"
+  fi
+  python3 -c 'import bcrypt, yaml' >/dev/null 2>&1 || die "Python bcrypt and YAML modules are required for AdGuard authentication"
+}
+
+validate_adguard_bootstrap_password() {
+  ensure_adguard_auth_dependencies
+  local target
+  target=$(target_path /etc/AdGuardHome/AdGuardHome.yaml)
+  adguard_auth_users_yaml "$target" >/dev/null || die "existing AdGuard configuration or users are invalid; refusing to overwrite them"
+}
+
+adguard_auth_users_yaml() {
+  local source=$1
+  DNSCOMPLEX_WEB_PASSWORD=${DNSCOMPLEX_WEB_PASSWORD:-} python3 - "$source" <<'PY'
+import os
+import re
+import stat
+import sys
+from pathlib import Path
+
+import bcrypt
+import yaml
+
+class UniqueLoader(yaml.SafeLoader):
+    pass
+
+class ConfigDumper(yaml.SafeDumper):
+    def increase_indent(self, flow=False, indentless=False):
+        return super().increase_indent(flow, False)
+
+def mapping(loader, node, deep=False):
+    result = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        if key in result:
+            raise ValueError("duplicate YAML key")
+        result[key] = loader.construct_object(value_node, deep=deep)
+    return result
+
+UniqueLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, mapping)
+path = Path(sys.argv[1])
+users = []
+if path.exists():
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        raise SystemExit(1)
+    try:
+        config = yaml.load(path.read_text(encoding="utf-8"), Loader=UniqueLoader)
+    except Exception:
+        raise SystemExit(1)
+    if not isinstance(config, dict):
+        raise SystemExit(1)
+    if "users" in config:
+        users = config["users"]
+        if not isinstance(users, list):
+            raise SystemExit(1)
+for user in users:
+    if not isinstance(user, dict):
+        raise SystemExit(1)
+    name, encoded = user.get("name"), user.get("password")
+    if not isinstance(name, str) or not name or len(name) > 128 or any(ord(c) < 32 for c in name):
+        raise SystemExit(1)
+    if not isinstance(encoded, str) or not re.fullmatch(r"\$2[aby]\$(?:0[4-9]|[12][0-9]|3[01])\$[./A-Za-z0-9]{53}", encoded):
+        raise SystemExit(1)
+if len({user["name"] for user in users}) != len(users):
+    raise SystemExit(1)
+if not users:
+    value = os.environ.get("DNSCOMPLEX_WEB_PASSWORD", "").encode("utf-8")
+    if not 8 <= len(value) <= 72:
+        raise SystemExit(1)
+    users = [{"name": "admin", "password": bcrypt.hashpw(value, bcrypt.gensalt(rounds=12)).decode("ascii")}]
+sys.stdout.write(yaml.dump({"users": users}, Dumper=ConfigDumper, sort_keys=False, allow_unicode=True))
+PY
+}
+
 require_debian13() {
   [[ "$DRY_RUN" == "1" ]] && return 0
   [[ -r /etc/os-release ]] || die "/etc/os-release not found"
@@ -598,6 +963,37 @@ write_file_atomic() (
   chmod 0755 "$temp" || exit 1
   mv -f "$temp" "$target"
 )
+
+write_private_file_atomic() (
+  local target temp cleanup
+  target=$(target_path "$1") || exit $?
+  mkdir -p -- "$(dirname "$target")" || exit $?
+  temp=$(mktemp "${target}.XXXXXX") || exit $?
+  printf -v cleanup 'rm -f -- %q' "$temp"
+  trap "$cleanup" EXIT
+  chmod 0600 "$temp" || exit $?
+  cat >"$temp" || exit $?
+  mv -f -- "$temp" "$target"
+)
+
+write_runtime_config_atomic() (
+  local target temp cleanup
+  target=$(target_path "$1") || exit $?
+  mkdir -p -- "$(dirname "$target")" || exit $?
+  temp=$(mktemp "${target}.XXXXXX") || exit $?
+  printf -v cleanup 'rm -f -- %q' "$temp"
+  trap "$cleanup" EXIT
+  chmod 0600 "$temp" || exit $?
+  cat >"$temp" || exit $?
+  secret_store_cmd migrate --config "$temp" --previous "$target" \
+    --store "$(dirname "$target")/secrets" || exit $?
+  mv -f -- "$temp" "$target"
+)
+
+render_secret_support() {
+  secret_store_code | write_file /usr/local/lib/dnscomplex-config/secret_store.py
+  chmod_target 0755 /usr/local/lib/dnscomplex-config/secret_store.py
+}
 
 append_file() {
   local path=$1
@@ -804,6 +1200,7 @@ smartdns_upstream_line() {
   local group=$2
   local group_option=""
   local exclude_default=""
+  local host_option=""
   # SmartDNS puts an unqualified upstream in the implicit default group.
   # Keep named profile groups explicit and isolated from that default group.
   if [[ "$group" != "default" ]]; then
@@ -815,7 +1212,12 @@ smartdns_upstream_line() {
       printf 'server-h3 %s%s%s\n' "$upstream" "$group_option" "$exclude_default"
       ;;
     https://*|http://*)
-      printf 'server-https %s%s -alpn http/1.1%s\n' "$upstream" "$group_option" "$exclude_default"
+      if [[ "$upstream" == https://cloudflare-dns.com/dns-query ]]; then
+        # Use the existing dataplane probe address to bootstrap DoH when DoT
+        # cannot connect, retaining the configured TLS hostname.
+        host_option=" -host-ip 104.16.248.249"
+      fi
+      printf 'server-https %s%s -alpn http/1.1%s%s\n' "$upstream" "$group_option" "$exclude_default" "$host_option"
       ;;
     tls://*)
       printf 'server-tls %s%s%s\n' "$upstream" "$group_option" "$exclude_default"
@@ -832,6 +1234,29 @@ smartdns_upstream_line() {
   esac
 }
 
+smartdns_upstream_lines() {
+  local group upstream upstreams
+  for group in "$@"; do
+    case "$group" in
+      default) upstreams=$DEFAULT_DNS_UPSTREAMS ;;
+      ai) upstreams=$AI_DNS_UPSTREAMS ;;
+      cn) upstreams=$CN_DNS_UPSTREAMS ;;
+      *) return 2 ;;
+    esac
+    while IFS= read -r upstream; do
+      [[ "$upstream" != *[[:space:][:cntrl:]]* ]] || return 1
+      smartdns_upstream_line "$upstream" "$group" || return $?
+    done < <(split_words "$upstreams")
+  done
+}
+
+smartdns_upstream_cache_path() {
+  local digest
+  digest=$(smartdns_upstream_lines default ai cn |
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())') || return $?
+  printf '/var/lib/smartdns/dnscomplex.cache-%s\n' "$digest"
+}
+
 smartdns_static_address_line() {
   local override=$1
   local domain=${override%%=*}
@@ -840,8 +1265,13 @@ smartdns_static_address_line() {
   printf 'address /-.%s/%s\n' "$domain" "$address"
 }
 
+runtime_config_literal() {
+  local value=$1 escaped_quote="'\\''"
+  printf "'%s'" "${value//\'/$escaped_quote}"
+}
+
 save_runtime_config() {
-  write_private_file /etc/dnscomplex/config.env <<EOF || return $?
+  write_runtime_config_atomic /etc/dnscomplex/config.env <<EOF || return $?
 DNSCOMPLEX_VERSION='$DNSCOMPLEX_VERSION'
 DEPLOY_MODE='$DEPLOY_MODE'
 WAN_IFACE='$WAN_IFACE'
@@ -864,10 +1294,10 @@ LAN_IPV6_GATEWAY='${LAN_IPV6_GATEWAY:-}'
 AI_IPSEC_SERVER='$AI_IPSEC_SERVER'
 CN_IPSEC_SERVER='$CN_IPSEC_SERVER'
 IPSEC_REMOTE_ID='$IPSEC_REMOTE_ID'
-AI_IPSEC_USERNAME='$AI_IPSEC_USERNAME'
-AI_IPSEC_PASSWORD='$AI_IPSEC_PASSWORD'
-CN_IPSEC_USERNAME='$CN_IPSEC_USERNAME'
-CN_IPSEC_PASSWORD='$CN_IPSEC_PASSWORD'
+AI_IPSEC_USERNAME=$(runtime_config_literal "$AI_IPSEC_USERNAME")
+AI_IPSEC_PASSWORD=$(runtime_config_literal "$AI_IPSEC_PASSWORD")
+CN_IPSEC_USERNAME=$(runtime_config_literal "$CN_IPSEC_USERNAME")
+CN_IPSEC_PASSWORD=$(runtime_config_literal "$CN_IPSEC_PASSWORD")
 DEFAULT_DNS_UPSTREAMS='$DEFAULT_DNS_UPSTREAMS'
 DEFAULT_DNS_STRATEGY='$DEFAULT_DNS_STRATEGY'
 DEFAULT_IPV6_MODE='$DEFAULT_IPV6_MODE'
@@ -903,14 +1333,17 @@ AI_EGRESS_MODE='$AI_EGRESS_MODE'
 CN_EGRESS_MODE='$CN_EGRESS_MODE'
 AI_QUIC_POLICY='$AI_QUIC_POLICY'
 CN_QUIC_POLICY='$CN_QUIC_POLICY'
-AI_XRAY_URI='$AI_XRAY_URI'
-CN_XRAY_URI='$CN_XRAY_URI'
-AI_XRAY_OUTBOUND_JSON='$AI_XRAY_OUTBOUND_JSON'
-CN_XRAY_OUTBOUND_JSON='$CN_XRAY_OUTBOUND_JSON'
+AI_XRAY_URI=$(runtime_config_literal "$AI_XRAY_URI")
+CN_XRAY_URI=$(runtime_config_literal "$CN_XRAY_URI")
+AI_XRAY_OUTBOUND_JSON=$(runtime_config_literal "$AI_XRAY_OUTBOUND_JSON")
+CN_XRAY_OUTBOUND_JSON=$(runtime_config_literal "$CN_XRAY_OUTBOUND_JSON")
 APPLE_PRIVATE_RELAY_BLOCK='$APPLE_PRIVATE_RELAY_BLOCK'
 DNSCOMPLEX_WEB_LISTEN='$DNSCOMPLEX_WEB_LISTEN'
 DNSCOMPLEX_WEB_PORT='$DNSCOMPLEX_WEB_PORT'
-DNSCOMPLEX_WEB_PASSWORD='$DNSCOMPLEX_WEB_PASSWORD'
+DNSCOMPLEX_WEB_HTTPS_PORT='$DNSCOMPLEX_WEB_HTTPS_PORT'
+DNSCOMPLEX_WEB_TLS_MODE='$DNSCOMPLEX_WEB_TLS_MODE'
+DNSCOMPLEX_WEB_ACCESS_CIDRS='$DNSCOMPLEX_WEB_ACCESS_CIDRS'
+DNSCOMPLEX_WEB_PASSWORD=$(runtime_config_literal "$DNSCOMPLEX_WEB_PASSWORD")
 DNSCOMPLEX_METRICS_LISTEN='$DNSCOMPLEX_METRICS_LISTEN'
 DNSCOMPLEX_METRICS_PORT='$DNSCOMPLEX_METRICS_PORT'
 DNSCOMPLEX_UPDATE_TIME='$DNSCOMPLEX_UPDATE_TIME'
@@ -945,6 +1378,20 @@ EOF
   chmod_target 0600 /etc/dnscomplex/config.env
 }
 
+install_private_deb_tool() (
+  set -e
+  local package=$1 binary=$2 target=$3 stage
+  local -a packages
+  stage=$(mktemp -d) || exit 1
+  trap 'rm -rf -- "$stage"' EXIT
+  cd "$stage" || exit 1
+  apt-get download "$package" || exit 1
+  packages=("$package"_*.deb)
+  [[ ${#packages[@]} -eq 1 && -f "${packages[0]}" ]] || exit 1
+  dpkg-deb -x "${packages[0]}" extracted || exit 1
+  install -D -m 0755 "extracted/usr/bin/$binary" "/usr/local/libexec/$target"
+)
+
 install_packages() {
   [[ "$DRY_RUN" == "1" ]] && return 0
   export DEBIAN_FRONTEND=noninteractive
@@ -955,12 +1402,13 @@ install_packages() {
     install -y \
     ca-certificates curl jq tar unzip iproute2 nftables conntrack dnsmasq radvd kmod \
     strongswan-swanctl strongswan-charon libcharon-extra-plugins libstrongswan-extra-plugins \
-    cron dnsutils python3 python3-bcrypt python3-yaml coreutils util-linux
+    cron dnsutils python3 coreutils util-linux python3-yaml python3-bcrypt
+  if [[ "$DNSCOMPLEX_WEB_TLS_MODE" == "managed" ]]; then
+    install_private_deb_tool caddy caddy dnscomplex-web-caddy || die "unable to install the private management HTTPS executable"
+  fi
   if [[ "$PROMETHEUS_MODE" == "local" ]]; then
-    apt-get \
-      -o Dpkg::Options::=--force-confdef \
-      -o Dpkg::Options::=--force-confold \
-      install -y prometheus alertmanager
+    install_private_deb_tool prometheus prometheus dnscomplex-prometheus || die "unable to install private Prometheus"
+    install_private_deb_tool prometheus-alertmanager prometheus-alertmanager dnscomplex-alertmanager || die "unable to install private Alertmanager"
   fi
   mkdir -p /var/lib/smartdns
   disable_conflicting_lan_services
@@ -1354,6 +1802,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", default="/etc/dnscomplex/config.env")
     parser.add_argument("--output", default="-")
+    parser.add_argument("--secret-store")
     parser.add_argument("--profile", choices=["ai", "cn"])
     parser.add_argument("--uri")
     parser.add_argument("--json")
@@ -1365,6 +1814,11 @@ def main():
     if args.json_file:
         with open(args.json_file, encoding="utf-8") as source: args.json = source.read()
     cfg = parse_env(args.config)
+    if any(value.startswith('secret://') for key, value in cfg.items() if key in {
+            'AI_XRAY_URI', 'CN_XRAY_URI', 'AI_XRAY_OUTBOUND_JSON', 'CN_XRAY_OUTBOUND_JSON'}):
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'dnscomplex-config'))
+        from secret_store import resolve_config
+        cfg = resolve_config(cfg, args.secret_store or os.path.join(os.path.dirname(args.config), 'secrets'))
     if args.profile and args.uri is not None:
         cfg[f"{args.profile.upper()}_XRAY_URI"] = args.uri
         cfg[f"{args.profile.upper()}_XRAY_OUTBOUND_JSON"] = ""
@@ -1376,8 +1830,9 @@ def main():
     if args.output == "-":
         sys.stdout.write(text)
     else:
-        os.makedirs(os.path.dirname(args.output), exist_ok=True)
-        fd, tmp = tempfile.mkstemp(prefix='.xray.', dir=os.path.dirname(args.output))
+        directory = os.path.dirname(os.path.abspath(args.output))
+        os.makedirs(directory, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix='.xray.', dir=directory)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 os.fchmod(fh.fileno(), 0o600)
@@ -1408,7 +1863,7 @@ Wants=network-online.target nftables.service
 [Service]
 Type=simple
 ExecStart=/usr/local/bin/xray run -config /usr/local/etc/xray/config.json
-ExecStartPost=/usr/local/sbin/dnscomplex egress-ready xray
+ExecStartPost=/usr/local/sbin/dnscomplex egress-ready xray-start "$MAINPID"
 ExecStopPost=/usr/local/sbin/dnscomplex egress-ready clear-xray
 Restart=on-failure
 RestartSec=3s
@@ -1736,7 +2191,8 @@ EOF
 }
 
 render_smartdns() {
-  local upstream
+  local upstream cache_path
+  cache_path=$(smartdns_upstream_cache_path) || return $?
   local default_bind="bind 127.0.0.1:$SMARTDNS_DEFAULT_PORT -group default"
   if [[ "${DEFAULT_IPV6_ACTIVE:-1}" == "0" ]]; then
     default_bind+=" -force-aaaa-soa"
@@ -1750,7 +2206,7 @@ bind 127.0.0.1:$SMARTDNS_CN_PORT -group cn -force-aaaa-soa -nftset #4:inet#dnsco
 cache-size 65536
 response-mode fastest-response
 cache-persist yes
-cache-file /var/lib/smartdns/dnscomplex.cache
+cache-file $cache_path
 cache-checkpoint-time 86400
 prefetch-domain yes
 serve-expired yes
@@ -1771,15 +2227,7 @@ EOF
     while IFS= read -r upstream; do
       smartdns_static_address_line "$upstream"
     done < <(split_words "$CN_STATIC_A_OVERRIDES")
-    while IFS= read -r upstream; do
-      smartdns_upstream_line "$upstream" default
-    done < <(split_words "$DEFAULT_DNS_UPSTREAMS")
-    while IFS= read -r upstream; do
-      smartdns_upstream_line "$upstream" ai
-    done < <(split_words "$AI_DNS_UPSTREAMS")
-    while IFS= read -r upstream; do
-      smartdns_upstream_line "$upstream" cn
-    done < <(split_words "$CN_DNS_UPSTREAMS")
+    smartdns_upstream_lines default ai cn
   } | write_file /etc/smartdns/smartdns.conf
 }
 
@@ -1846,6 +2294,10 @@ render_local_hosts() {
 # 192.0.2.10 example-host.local
 EOF
   fi
+  tmp=$(mktemp)
+  awk 'tolower($0) !~ /macbook-?air[.]local/' "$target" >"$tmp"
+  install -m 0644 "$tmp" "$target"
+  rm -f "$tmp"
 }
 
 write_adguard_allow_rules() {
@@ -2057,13 +2509,14 @@ ADGUARD_AUTH
 }
 
 render_adguard() (
-  local allow_rules candidate auth target
-  candidate=$(mktemp) || exit 1
-  allow_rules=$(mktemp) || { rm -f "$candidate"; exit 1; }
-  trap 'rm -f -- "$candidate" "$allow_rules"' EXIT
+  local work cleanup auth target
+  work=$(mktemp -d) || exit $?
+  printf -v cleanup 'rm -rf -- %q' "$work"
+  trap "$cleanup" EXIT
   auth=$(target_path /usr/local/lib/dnscomplex-config/adguard-auth.py)
   target=$(target_path /etc/AdGuardHome/AdGuardHome.yaml)
-  write_adguard_allow_rules >"$allow_rules"
+  write_adguard_allow_rules >"$work/allow-rules" || exit $?
+  adguard_auth_users_yaml "$(target_path /etc/AdGuardHome/AdGuardHome.yaml)" >"$work/users" || exit $?
   {
     cat <<EOF
 http:
@@ -2079,7 +2532,9 @@ http:
     insecure_enabled: false
   address: 127.0.0.1:3000
   session_ttl: 30d
-users: []
+EOF
+    cat "$work/users" || exit $?
+    cat <<'EOF'
 auth_attempts: 5
 block_auth_min: 15
 http_proxy: ""
@@ -2097,6 +2552,8 @@ dns:
   parental_enabled: false
   safe_search:
     enabled: false
+EOF
+    cat <<EOF
   upstream_dns:
     - 'tcp://$SINGBOX_DNS_LISTEN:$SINGBOX_DNS_PORT'
 EOF
@@ -2125,7 +2582,7 @@ filters:
 whitelist_filters: []
 user_rules:
 EOF
-    cat "$allow_rules"
+    cat "$work/allow-rules" || exit $?
     cat <<'EOF'
 dhcp:
   enabled: false
@@ -2144,9 +2601,9 @@ log:
   compress: false
 schema_version: 34
 EOF
-  } >"$candidate" || exit 1
+  } >"$work/config" || exit $?
   printf '%s' "$DNSCOMPLEX_WEB_PASSWORD" | python3 "$auth" \
-    --preserve-filtering --candidate "$candidate" --existing "$target" --output "$target"
+    --preserve-filtering --candidate "$work/config" --existing "$target" --output "$target"
 )
 
 render_adguard_service() {
@@ -2176,12 +2633,16 @@ render_swanctl() {
   if [[ "$DEPLOY_MODE" == "routeros-policy" ]]; then
     local_ip="$LINUX_LAN_IPV4"
   fi
-  local connections
+  local connections ai_user cn_user ai_pass cn_pass
+  ai_user=${AI_IPSEC_USERNAME//\\/\\\\}; ai_user=${ai_user//\"/\\\"}
+  cn_user=${CN_IPSEC_USERNAME//\\/\\\\}; cn_user=${cn_user//\"/\\\"}
+  ai_pass=${AI_IPSEC_PASSWORD//\\/\\\\}; ai_pass=${ai_pass//\"/\\\"}
+  cn_pass=${CN_IPSEC_PASSWORD//\\/\\\\}; cn_pass=${cn_pass//\"/\\\"}
   connections=$(for profile in ai cn; do
   if [[ "$profile" == ai ]]; then
-    server=$AI_IPSEC_SERVER xfrm_id=$AI_XFRM_ID eap_user=$AI_IPSEC_USERNAME
+    server=$AI_IPSEC_SERVER xfrm_id=$AI_XFRM_ID eap_user=$ai_user
   else
-    server=$CN_IPSEC_SERVER xfrm_id=$CN_XFRM_ID eap_user=$CN_IPSEC_USERNAME
+    server=$CN_IPSEC_SERVER xfrm_id=$CN_XFRM_ID eap_user=$cn_user
   fi
   for slot in "$profile" "$profile-next"; do
     start_action=start dpd_action=restart close_action=restart uniqueness=""
@@ -2201,7 +2662,7 @@ render_swanctl() {
 $uniqueness
     local {
       auth = eap-mschapv2
-      eap_id = $eap_user
+      eap_id = "$eap_user"
     }
     remote {
       auth = pubkey
@@ -2223,19 +2684,19 @@ $uniqueness
 CONNECTION
   done
 done) || return $?
-  write_private_file /etc/swanctl/swanctl.conf <<EOF || return $?
+  write_private_file_atomic /etc/swanctl/swanctl.conf <<EOF || return $?
 connections {
 $connections
 }
 
 secrets {
   eap-ai {
-    id = $AI_IPSEC_USERNAME
-    secret = "$AI_IPSEC_PASSWORD"
+    id = "$ai_user"
+    secret = "$ai_pass"
   }
   eap-cn {
-    id = $CN_IPSEC_USERNAME
-    secret = "$CN_IPSEC_PASSWORD"
+    id = "$cn_user"
+    secret = "$cn_pass"
   }
 }
 EOF
@@ -3050,7 +3511,8 @@ smartdns.service|AdGuardHome.service|sing-box.service|xray-dnscomplex.service|\
 dnscomplex-network-ready.service|dnscomplex-ipsec-ifaces.service|dnscomplex-ipsec-ready.service|\
 dnscomplex-routing.service|dnscomplex-health.timer|dnscomplex-update.timer|\
 dnscomplex-cn-overrides.timer|dnscomplex-nftset-refresh.timer|dnscomplex-metrics.service|\
-dnscomplex-metrics-sample.timer|dnscomplex-web.service|sshd-unix-local.socket|\
+dnscomplex-metrics-sample.timer|dnscomplex-web.service|dnscomplex-web-https.service|\
+dnscomplex-prometheus.service|dnscomplex-alertmanager.service|sshd-unix-local.socket|\
 sshd-vsock.socket|sshd-unix-export.socket)
       return 0
       ;;
@@ -3083,7 +3545,10 @@ dnscomplex-cn-overrides.timer
 dnscomplex-nftset-refresh.timer
 dnscomplex-metrics.service
 dnscomplex-metrics-sample.timer
+dnscomplex-alertmanager.service
+dnscomplex-prometheus.service
 dnscomplex-web.service
+dnscomplex-web-https.service
 sshd-unix-local.socket
 sshd-vsock.socket
 sshd-unix-export.socket
@@ -3103,7 +3568,10 @@ dnscomplex-nftset-refresh.timer
 dnscomplex-nftset-refresh.service
 dnscomplex-metrics-sample.timer
 dnscomplex-metrics-sample.service
+dnscomplex-prometheus.service
+dnscomplex-alertmanager.service
 dnscomplex-metrics.service
+dnscomplex-web-https.service
 dnscomplex-web.service
 smartdns.service
 AdGuardHome.service
@@ -3200,37 +3668,33 @@ restore_service_state_file() {
     [[ -n "$enabled" && -n "$active" ]] || continue
     case "$active" in
       active|activating|reloading)
-        case "$unit" in
-          nftables.service)
-            if [[ -n "${DNSCOMPLEX_RESTORE_HANDOFF_RULES:-}" ]]; then
-              (
-                flock -x 9 || exit 1
-                handoff_dir=${DNSCOMPLEX_RESTORE_HANDOFF_RULES%/*}
-                if systemctl is-active --quiet "${handoff_dir##*/}.service"; then
-                  cat -- /etc/nftables.conf "$DNSCOMPLEX_RESTORE_HANDOFF_RULES" | nft -f -
-                else
-                  systemctl restart "$unit"
-                fi
-              ) 9>/run/lock/dnscomplex-dns-handoff.lock || failed=1
-            else
-              systemctl restart "$unit" || failed=1
-            fi
-            ;;
-          # Quiescing stopped these units. Dependencies may already be
-          # starting them again, so join that work instead of interrupting it.
-          dnscomplex-ipsec-ready.service|dnscomplex-routing.service)
-            if [[ "$active" == activating ]]; then
-              # An in-progress startup does not prove that the archived
-              # egress was ready. Requeue it with the normal readiness gates.
-              systemctl --no-block start "$unit" || failed=1
-              warn "$unit was still starting in the backup; readiness remains pending"
-            else
-              # An older manager can race the strongSwan start action.
-              systemctl start "$unit" || systemctl start "$unit" || failed=1
-            fi
-            ;;
-          *) systemctl restart "$unit" || failed=1 ;;
-        esac
+    case "$unit" in
+      nftables.service)
+        if [[ -n "${DNSCOMPLEX_RESTORE_HANDOFF_RULES:-}" ]]; then
+          (
+            flock -x 9 || exit 1
+            handoff_dir=${DNSCOMPLEX_RESTORE_HANDOFF_RULES%/*}
+            systemctl is-active --quiet "${handoff_dir##*/}-standby.service" || exit 1
+            cat -- /etc/nftables.conf "$DNSCOMPLEX_RESTORE_HANDOFF_RULES" | nft -f -
+          ) 9>/run/lock/dnscomplex-dns-handoff.lock || failed=1
+        else
+          systemctl restart "$unit" || failed=1
+        fi
+        ;;
+      dnscomplex-ipsec-ready.service|dnscomplex-routing.service)
+        if [[ "$active" == activating ]]; then
+          systemctl --no-block start "$unit" || failed=1
+          active=$(systemctl show -p ActiveState --value "$unit" 2>/dev/null || true)
+          case "$active" in
+            active|activating) warn "$unit remains in progress after backup restore; readiness is pending" ;;
+            *) warn "$unit could not resume readiness after backup restore"; failed=1 ;;
+          esac
+        else
+          systemctl start "$unit" || systemctl start "$unit" || failed=1
+        fi
+        ;;
+      *) systemctl restart "$unit" || failed=1 ;;
+    esac
         ;;
       inactive|failed|deactivating|maintenance|unknown)
         systemctl stop "$unit" || failed=1
@@ -3505,6 +3969,8 @@ ExecStart=/usr/local/libexec/dnscomplex-restore-recover --services
 [Install]
 RequiredBy=multi-user.target
 EOF
+  chmod_target 0644 /etc/systemd/system/dnscomplex-restore-recovery.service
+  chmod_target 0644 /etc/systemd/system/dnscomplex-restore-services.service
 }
 
 render_operation_lifecycle() {
@@ -3513,6 +3979,7 @@ render_operation_lifecycle() {
 """Fixed dnscomplex writer lifecycle. Payload and recovery data never enter argv."""
 import contextlib
 import fcntl
+import heapq
 import hashlib
 import json
 import os
@@ -3689,9 +4156,10 @@ def cleanup_staging():
     if removed: sync(OPERATIONS)
 
 
-def gate(own=None):
+def gate(own=None, *, defer_queued=False):
     if not OPERATIONS.exists(): return
     private(OPERATIONS, True)
+    waiting = False
     for directory in operation_directories():
         private(directory, True)
         value = read(directory / 'manifest.json')
@@ -3699,7 +4167,14 @@ def gate(own=None):
             if value.get('schema_version') != 1 or value.get('id') != own or value.get('phase') not in ('queued','preparing','prepared','applying','rolling-back','recovering'):
                 raise ValueError('invalid inherited operation ownership')
             continue
+        if defer_queued and value.get('phase') == 'queued':
+            pending = record(directory.name)
+            if (pending['phase'] == 'queued' and pending['rollback_state'] == 'not-started' and
+                    pending['deadline'] > time.time()):
+                waiting = True
+                continue
         if value.get('phase') not in TERMINAL: raise OperationBusy('unresolved operation blocks mutation')
+    return waiting
 
 
 def systemctl(*args):
@@ -3719,25 +4194,79 @@ def status(oid):
                     'recovery-required':'Recovery is pending.'}.get(phase,'Operation in progress.'))
 
 
-def submit(action, payload, *, announce=None, lock_timeout=0):
+class OperationPrecondition(ValueError):
+    pass
+
+
+def config_revision(path):
+    info = os.stat(path, follow_symlinks=False)
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError('invalid config source')
+    stamp = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size)
+    return '"' + hashlib.sha256(repr(stamp).encode()).hexdigest() + '"'
+
+
+def list_operations(limit=50, actor=None):
+    if not OPERATIONS.exists():
+        return {'operations': [], 'truncated': False}
+    started = time.monotonic()
+    entries = []
+    truncated = False
+    for index, directory in enumerate(operation_directories()):
+        if index >= 4096 or time.monotonic() - started >= 2:
+            truncated = True
+            break
+        if actor is not None and record(directory.name).get('actor') != actor:
+            continue
+        entries.append((directory.stat().st_mtime_ns, directory.name))
+    recent = heapq.nlargest(limit, entries)
+    return {'operations': [status(oid) for _, oid in recent], 'truncated': truncated or len(entries) > limit}
+
+
+def resume_request(request_id, action, payload_sha256, actor):
+    if request_id is None or not (OPERATIONS / request_id).is_dir():
+        return None
+    value = record(request_id)
+    if (not value.get('client_request') or value['action'] != action or value.get('candidate_sha256') != payload_sha256
+            or value.get('actor') != actor):
+        raise OperationBusy('request ID already belongs to a different operation')
+    return status(request_id)
+
+
+def submit(action, payload, *, announce=None, request_id=None, if_match=None, actor=None, lock_timeout=0):
     if action in ('refresh-nftsets','refresh-cn-overrides'): raise ValueError('runtime refresh requires scoped execution')
     if action not in ACTIONS or not isinstance(payload, dict): raise ValueError('invalid operation action')
-    if len(json.dumps(payload).encode()) > 1024*1024: raise ValueError('payload too large')
+    payload_bytes = (json.dumps(payload, sort_keys=True) + '\n').encode()
+    if len(payload_bytes) > 1024*1024: raise ValueError('payload too large')
+    if request_id is not None and not re.fullmatch('[a-f0-9]{32}', request_id):
+        raise ValueError('invalid request ID')
+    if actor is not None and not re.fullmatch('[a-zA-Z0-9_.-]{1,64}', actor):
+        raise ValueError('invalid operation actor')
+    payload_sha256 = hashlib.sha256(payload_bytes).hexdigest()
     mkdir(OPERATIONS)
+    existing = resume_request(request_id, action, payload_sha256, actor)
+    if existing is not None:
+        return existing
     with locked(LOCK, False, timeout=lock_timeout):
+        existing = resume_request(request_id, action, payload_sha256, actor)
+        if existing is not None:
+            return existing
         cleanup_staging()
         # An interrupted previous submit can be resumed by an ordinary CLI/API
         # mutation; recovery must not depend on a web restart.
         resume()
         gate()
-        oid = uuid.uuid4().hex
+        if if_match is not None and if_match != config_revision(ROOT / 'etc/dnscomplex/config.env'):
+            raise OperationPrecondition('configuration changed since it was read')
+        oid = request_id or uuid.uuid4().hex
         directory = OPERATIONS / oid
         staging = OPERATIONS / ('.operation-submit.'+oid)
         mkdir(staging)
         write(staging / 'payload.json', payload)
         write(staging / 'manifest.json', dict(schema_version=1,id=oid,action=action,phase='queued',
             owner_unit='dnscomplex-operation@'+oid+'.service',deadline=int(time.time())+300,
-            rollback_state='not-started',error_code='',candidate_sha256=digest(staging/'payload.json')))
+            rollback_state='not-started',error_code='',candidate_sha256=payload_sha256,
+            client_request=request_id is not None, actor=actor, config_revision=if_match))
         sync(staging)
         if directory.exists() or directory.is_symlink(): raise ValueError('operation ID collision')
         os.rename(staging,directory)
@@ -3859,6 +4388,11 @@ def worker(oid):
         if value['phase'] in TERMINAL: return 0
         if value['phase'] != 'queued': raise ValueError('operation already started')
         gate(oid)
+        expected = value.get('config_revision')
+        if expected is not None and config_revision(ROOT / 'etc/dnscomplex/config.env') != expected:
+            update(oid, phase='rolled-back', rollback_state='not-needed', error_code='PREPARE_FAILED')
+            cleanup(oid)
+            return 1
         update(oid,phase='preparing',deadline=int(time.time())+300)
         try: prepare(oid,fd)
         except (OSError,ValueError,KeyError,subprocess.SubprocessError):
@@ -4066,7 +4600,8 @@ def cli(command, args):
     action,payload=cli_payload(command,args)
     # A scheduled update may start during the watchdog's maintenance window.
     # Wait only to acquire the lock, before an operation ID can be published.
-    lock_timeout = 90 if action == 'update-geosite' and os.environ.get('DNSCOMPLEX_TIMER_MODE') == '1' else 0
+    timer_update = action == 'update-geosite' and os.environ.get('DNSCOMPLEX_TIMER_MODE') == '1'
+    lock_timeout = 90 if timer_update and os.environ.get('DNSCOMPLEX_OPERATION_NONBLOCKING') != '1' else 0
     # Defer interactive termination only through durable ID + bounded handoff.
     # systemctl children use their own session, so terminal Ctrl-C cannot kill
     # the handoff client before the independent writer/guard has been scheduled.
@@ -4093,9 +4628,20 @@ def main():
         values=sys.stdin.buffer.read(1048577)
         if len(values)>1048576 or not values.endswith(b'\0'): raise ValueError('invalid CLI input')
         return cli(args[0],values[:-1].decode().split('\0') if values!=b'\0' else [])
-    elif action == 'submit': print(json.dumps(submit(args[0],json.load(sys.stdin))))
-    elif action == 'status': print(json.dumps(status(args[0])))
-    elif action == 'gate': gate(os.environ.get('DNSCOMPLEX_OPERATION_ID'))
+    elif action == 'submit':
+        print(json.dumps(submit(args[0], json.load(sys.stdin),
+                                request_id=args[1] or None if len(args) > 1 else None,
+                                if_match=args[2] or None if len(args) > 2 else None,
+                                actor=args[3] or None if len(args) > 3 else None)))
+    elif action == 'status':
+        if len(args) > 1 and record(args[0]).get('actor') != args[1]:
+            raise FileNotFoundError('operation unavailable')
+        print(json.dumps(status(args[0])))
+    elif action == 'list': print(json.dumps(list_operations(actor=args[0] if args else None)))
+    elif action == 'gate':
+        if args not in ([], ['--defer-queued']): raise ValueError('invalid operation gate arguments')
+        if gate(os.environ.get('DNSCOMPLEX_OPERATION_ID'), defer_queued=bool(args)):
+            return 6  # A writer is queued within its deadline; the watchdog can defer.
     elif action == 'worker': return worker(args[0])
     elif action == 'recover': return recover(args[0])
     elif action == 'queue-recovery': queue_recovery(args[0])
@@ -4116,6 +4662,7 @@ if __name__ == '__main__':
     try: sys.exit(main())
     except (OperationBusy,BlockingIOError): print('Operation busy or recovery pending.',file=sys.stderr); sys.exit(3)
     except FileNotFoundError: print('Operation not found.',file=sys.stderr); sys.exit(4)
+    except OperationPrecondition: print('Configuration changed since it was read.',file=sys.stderr); sys.exit(5)
     except (OSError,ValueError,KeyError,TypeError,subprocess.SubprocessError):
         print('Operation validation or execution failed.',file=sys.stderr); sys.exit(1)
 OPERATION_HELPER
@@ -4136,7 +4683,8 @@ EOF
   write_file /etc/systemd/system/dnscomplex-operation-recovery@.service <<'EOF'
 [Unit]
 Description=Recover dnscomplex persistent operation
-After=dnscomplex-operation@%i.service
+# At boot the full service restore owns quiescing the shared DNS and routing units first.
+After=dnscomplex-operation@%i.service dnscomplex-restore-services.service
 
 [Service]
 Type=exec
@@ -4164,6 +4712,10 @@ Type=oneshot
 ExecStart=/usr/bin/python3 /usr/local/libexec/dnscomplex-operation guard %i
 TimeoutStartSec=30
 EOF
+  chmod_target 0644 /etc/systemd/system/dnscomplex-operation@.service
+  chmod_target 0644 /etc/systemd/system/dnscomplex-operation-recovery@.service
+  chmod_target 0644 /etc/systemd/system/dnscomplex-operation-guard@.service
+  chmod_target 0644 /etc/systemd/system/dnscomplex-operation-guard@.timer
 }
 
 render_logging_policy() {
@@ -5949,6 +6501,25 @@ EOF
 }
 
 render_routeros() {
+  if [[ "$DEPLOY_MODE" == routeros-policy ]]; then
+    python3 - "${HA_PRIMARY_IP:-$LINUX_LAN_IPV4}" "${HA_SECONDARY_IP:-}" "$LAN_CLIENT_IPV4_CIDR" <<'VALIDATE_ROUTEROS' || die "invalid RouterOS gateway or LAN address"
+import ipaddress, sys
+
+primary = ipaddress.IPv4Address(sys.argv[1])
+secondary = ipaddress.IPv4Address(sys.argv[2]) if sys.argv[2] else None
+ipaddress.IPv4Network(sys.argv[3], strict=False)
+if primary == secondary:
+    raise ValueError("primary and secondary need distinct addresses")
+VALIDATE_ROUTEROS
+    if [[ "$HA_MODE" != single || -n "${HA_SECONDARY_IP:-}" || "$HA_HEALTH_URL" == /readyz ]]; then
+      render_routeros_readiness
+      return
+    fi
+  fi
+  render_routeros_single
+}
+
+render_routeros_single() {
   local lan_network
   if [[ "$DEPLOY_MODE" == "routeros-policy" ]]; then
     local primary_ip secondary_ip health_url primary_url secondary_url route_connection_match=""
@@ -6119,6 +6690,247 @@ EOF
 # address-list above and use one dedicated IPv4+MAC policy rule for it.
 EOF
     fi
+    return 0
+  fi
+
+  local transit_if="dnscomplex-transit-v${TRANSIT_VLAN_ID}"
+  local lan_vlan="dnscomplex-lan-v${LAN_VLAN_ID}"
+  lan_network=$(ipv4_network "$LAN_IPV4_CIDR")
+
+  write_file /var/lib/dnscomplex/routeros.rsc <<EOF
+# Review before applying on RouterOS 7.
+# Existing RouterOS DoH: validate its public CA chain before enabling verification.
+# Cloudflare 1.1.1.1 currently requires SSL.com Root Certification Authority ECC.
+# Obtain it from a trusted CA store and confirm certificate DER SHA256:
+# 3417bb06cc6007da1b961c920b8ab4ce3fad820e4aa30b9acbc4a74ebdcebc65
+# Import the public CA (no private key), trusted=yes, trust-store=dns,fetch on 7.24.
+# Then test new DNS queries with a timed rollback before committing:
+# /ip/dns/set verify-doh-cert=yes
+# Keep the existing DoH endpoint; do not forward all RouterOS DNS to this VM
+# without independent bootstrap DNS, or a RouterOS/VM resolver loop may result.
+# Replace interface=<TRUNK_PORT> with the physical port connected to $WAN_IFACE.
+/interface/vlan/add name=$transit_if vlan-id=$TRANSIT_VLAN_ID interface=<TRUNK_PORT>
+/interface/vlan/add name=$lan_vlan vlan-id=$LAN_VLAN_ID interface=<TRUNK_PORT>
+/ip/address/add address=$ROUTEROS_TRANSIT_IPV4/30 interface=$transit_if comment=dnscomplex-transit
+/ipv6/address/add address=$ROUTEROS_TRANSIT_IPV6/64 interface=$transit_if advertise=no comment=dnscomplex-transit
+/ip/route/add dst-address=$lan_network gateway=$LINUX_TRANSIT_IPV4 comment=dnscomplex-lan-v4
+/ipv6/route/add dst-address=$LAN_IPV6_PREFIX gateway=$LINUX_TRANSIT_IPV6 comment=dnscomplex-lan-v6
+/ip/firewall/filter/add chain=forward src-address=$lan_network action=accept comment=dnscomplex-lan-forward
+/ipv6/firewall/filter/add chain=forward src-address=$LAN_IPV6_PREFIX action=accept comment=dnscomplex-lan-forward
+# Keep RouterOS WAN NAT/firewall policy authoritative for default IPv4/IPv6 connectivity.
+# If you keep RouterOS DHCP/RA elsewhere, make sure clients use $LAN_IPV4_CIDR and DNS gateway $(cidr_addr "$LAN_IPV4_CIDR").
+EOF
+}
+
+
+render_routeros_readiness() {
+  local lan_network
+  if [[ "$DEPLOY_MODE" == "routeros-policy" ]]; then
+    local primary_ip secondary_ip
+    primary_ip=${HA_PRIMARY_IP:-$LINUX_LAN_IPV4}
+    secondary_ip=${HA_SECONDARY_IP:-}
+    write_file /var/lib/dnscomplex/routeros.rsc <<EOF
+# RouterOS 7 policy routing for $HA_MODE. Primary $primary_ip. Secondary ${secondary_ip:-none}.
+# Replace <LAN_BRIDGE_OR_INTERFACE>. Before importing, back up RouterOS and exclude the
+# test client lists from FastTrack, including connections that were previously fast-tracked.
+# Keep RouterOS DoH independent of this VM to avoid a resolver loop.
+# Add only the test clients to dnscomplex-clients or dnscomplex-strict-clients.
+# Give both strict entries the same unique comment, e.g. dnscomplex-strict:test01.
+# /ip/firewall/address-list/add list=dnscomplex-strict-clients address=192.0.2.10 comment=dnscomplex-strict:test01
+# /ipv6/firewall/address-list/add list=dnscomplex-strict-clients address=2001:db8:1234::/64 comment=dnscomplex-strict:test01
+# Use a dedicated prefix for devices with rotating IPv6 addresses.
+# The RouterOS HTTP probe requests / on port $DNSCOMPLEX_METRICS_PORT; the exporter
+# serves the same gateway readiness contract at / and /readyz.
+# With no ready gateway, dnscomplex-fail-open applies only to dnscomplex-clients.
+# Strict clients may reach the explicitly listed local prefixes. IPv6 external forwarding
+# stays blocked for strict clients because this template provisions IPv4 policy routes.
+
+{
+:local lan "<LAN_BRIDGE_OR_INTERFACE>"
+:if ([:len [/interface/find where name=\$lan]] != 1) do={ :error "dnscomplex LAN interface is missing" }
+:foreach client in=[/ip/firewall/address-list/find where list="dnscomplex-strict-clients" and disabled=no] do={
+  :local tag [/ip/firewall/address-list/get \$client comment]
+  :if (!(\$tag~"^dnscomplex-strict:[a-zA-Z0-9_.-]+\\\$") || [:len [/ipv6/firewall/address-list/find where list="dnscomplex-strict-clients" and comment=\$tag and disabled=no]] = 0) do={
+    :error "dnscomplex strict client requires a tagged IPv4 and IPv6 enrollment"
+  }
+}
+:foreach entry in=[/system/scheduler/find where name="dnscomplex-ha-reconcile"] do={ /system/scheduler/disable \$entry }
+:if ([:len [/system/script/job/find where script="dnscomplex-ha-reconcile"]] > 0) do={ :error "retry after current dnscomplex reconciliation exits" }
+EOF
+    append_file /var/lib/dnscomplex/routeros.rsc <<'EOF'
+:local v4Guard [/ip/firewall/filter/find where comment="dnscomplex-strict-guard-forward"]
+:if ([:len $v4Guard] = 0) do={
+  /ip/firewall/filter/add chain=forward in-interface=$lan src-address-list=dnscomplex-strict-clients dst-address-list=!dnscomplex-strict-local action=drop comment=dnscomplex-strict-guard-forward
+  :set v4Guard [/ip/firewall/filter/find where comment="dnscomplex-strict-guard-forward"]
+}
+/ip/firewall/filter/enable $v4Guard
+/ip/firewall/filter/set $v4Guard in-interface=$lan
+:local firstV4 [:pick [/ip/firewall/filter/find where dynamic=no] 0]
+:if ($v4Guard != $firstV4) do={ /ip/firewall/filter/move $v4Guard destination=$firstV4 }
+:foreach proto in={"udp";"tcp"} do={
+  :local dnsTag ("dnscomplex-strict-guard-dns-" . $proto)
+  :local dnsGuard [/ip/firewall/filter/find where comment=$dnsTag]
+  :if ([:len $dnsGuard] = 0) do={
+    /ip/firewall/filter/add chain=input in-interface=$lan src-address-list=dnscomplex-strict-clients protocol=$proto dst-port=53 action=drop comment=$dnsTag
+    :set dnsGuard [/ip/firewall/filter/find where comment=$dnsTag]
+  }
+  /ip/firewall/filter/enable $dnsGuard
+  /ip/firewall/filter/set $dnsGuard in-interface=$lan
+  :set firstV4 [:pick [/ip/firewall/filter/find where dynamic=no] 0]
+  :if ($dnsGuard != $firstV4) do={ /ip/firewall/filter/move $dnsGuard destination=$firstV4 }
+}
+:local v6Guard [/ipv6/firewall/filter/find where comment="dnscomplex-strict-guard-ipv6"]
+:if ([:len $v6Guard] = 0) do={
+  /ipv6/firewall/filter/add chain=forward in-interface=$lan src-address-list=dnscomplex-strict-clients dst-address-list=!dnscomplex-strict-local action=drop comment=dnscomplex-strict-guard-ipv6
+  :set v6Guard [/ipv6/firewall/filter/find where comment="dnscomplex-strict-guard-ipv6"]
+}
+/ipv6/firewall/filter/enable $v6Guard
+/ipv6/firewall/filter/set $v6Guard in-interface=$lan
+:local firstV6 [:pick [/ipv6/firewall/filter/find where dynamic=no] 0]
+:if ($v6Guard != $firstV6) do={ /ipv6/firewall/filter/move $v6Guard destination=$firstV6 }
+:foreach proto in={"udp";"tcp"} do={
+  :local dnsTag ("dnscomplex-strict-guard-ipv6-dns-" . $proto)
+  :local dnsGuard [/ipv6/firewall/filter/find where comment=$dnsTag]
+  :if ([:len $dnsGuard] = 0) do={
+    /ipv6/firewall/filter/add chain=input in-interface=$lan src-address-list=dnscomplex-strict-clients protocol=$proto dst-port=53 action=drop comment=$dnsTag
+    :set dnsGuard [/ipv6/firewall/filter/find where comment=$dnsTag]
+  }
+  /ipv6/firewall/filter/enable $dnsGuard
+  /ipv6/firewall/filter/set $dnsGuard in-interface=$lan
+  :set firstV6 [:pick [/ipv6/firewall/filter/find where dynamic=no] 0]
+  :if ($dnsGuard != $firstV6) do={ /ipv6/firewall/filter/move $dnsGuard destination=$firstV6 }
+}
+EOF
+    append_file /var/lib/dnscomplex/routeros.rsc <<EOF
+:local oldProbes [/tool/netwatch/find where comment~"^dnscomplex-(primary|secondary)-health(-simple)?\\\$"]
+:foreach entry in=\$oldProbes do={ /tool/netwatch/disable \$entry }
+
+:if ([:len [/routing/table/find where name="dnscomplex"]] = 0) do={ /routing/table/add name=dnscomplex fib }
+:local primaryRoute [/ip/route/find where comment="dnscomplex-policy-to-vm-primary"]
+:if ([:len \$primaryRoute] = 0) do={
+  /ip/route/add dst-address=0.0.0.0/0 gateway=$primary_ip routing-table=dnscomplex distance=1 disabled=yes comment=dnscomplex-policy-to-vm-primary
+} else={
+  /ip/route/set \$primaryRoute gateway=$primary_ip check-gateway=none disabled=yes
+}
+:local primaryAddress [/ip/firewall/address-list/find where list="dnscomplex-vm" and comment="dnscomplex-vm-primary"]
+:if ([:len \$primaryAddress] = 0) do={
+  /ip/firewall/address-list/add list=dnscomplex-vm address=$primary_ip comment=dnscomplex-vm-primary
+} else={ /ip/firewall/address-list/set \$primaryAddress address=$primary_ip }
+:local primaryProbe [/tool/netwatch/find where comment="dnscomplex-primary-health-v2"]
+:if ([:len \$primaryProbe] = 0) do={
+  /tool/netwatch/add host=$primary_ip port=$DNSCOMPLEX_METRICS_PORT interval=10s timeout=2s startup-delay=10s type=http-get comment=dnscomplex-primary-health-v2
+} else={ /tool/netwatch/set \$primaryProbe host=$primary_ip port=$DNSCOMPLEX_METRICS_PORT disabled=no }
+
+:if ([:len [/ip/firewall/address-list/find where list="dnscomplex-strict-local" and address="$LAN_CLIENT_IPV4_CIDR"]] = 0) do={
+  /ip/firewall/address-list/add list=dnscomplex-strict-local address=$LAN_CLIENT_IPV4_CIDR comment=dnscomplex-strict-local-lan
+}
+EOF
+    if [[ -n "$secondary_ip" ]]; then
+      append_file /var/lib/dnscomplex/routeros.rsc <<EOF
+:local secondaryRoute [/ip/route/find where comment="dnscomplex-policy-to-vm-secondary"]
+:if ([:len \$secondaryRoute] = 0) do={
+  /ip/route/add dst-address=0.0.0.0/0 gateway=$secondary_ip routing-table=dnscomplex distance=2 disabled=yes comment=dnscomplex-policy-to-vm-secondary
+} else={
+  /ip/route/set \$secondaryRoute gateway=$secondary_ip check-gateway=none disabled=yes
+}
+:local secondaryAddress [/ip/firewall/address-list/find where list="dnscomplex-vm" and comment="dnscomplex-vm-secondary"]
+:if ([:len \$secondaryAddress] = 0) do={
+  /ip/firewall/address-list/add list=dnscomplex-vm address=$secondary_ip comment=dnscomplex-vm-secondary
+} else={ /ip/firewall/address-list/set \$secondaryAddress address=$secondary_ip }
+:local secondaryProbe [/tool/netwatch/find where comment="dnscomplex-secondary-health-v2"]
+:if ([:len \$secondaryProbe] = 0) do={
+  /tool/netwatch/add host=$secondary_ip port=$DNSCOMPLEX_METRICS_PORT interval=10s timeout=2s startup-delay=10s type=http-get comment=dnscomplex-secondary-health-v2
+} else={ /tool/netwatch/set \$secondaryProbe host=$secondary_ip port=$DNSCOMPLEX_METRICS_PORT disabled=no }
+EOF
+    else
+      append_file /var/lib/dnscomplex/routeros.rsc <<'EOF'
+:foreach entry in=[/tool/netwatch/find where comment="dnscomplex-secondary-health-v2"] do={ /tool/netwatch/disable $entry }
+:foreach entry in=[/ip/route/find where comment="dnscomplex-policy-to-vm-secondary"] do={ /ip/route/disable $entry }
+EOF
+    fi
+    append_file /var/lib/dnscomplex/routeros.rsc <<EOF
+:foreach suffix in={"normal";"strict"} do={
+  :local clients "dnscomplex-clients"
+  :local markTag "dnscomplex-policy-to-vm"
+  :local natPrefix "dnscomplex-force-dns-"
+  :if (\$suffix = "strict") do={
+    :set clients "dnscomplex-strict-clients"
+    :set markTag "dnscomplex-policy-strict"
+    :set natPrefix "dnscomplex-force-dns-strict-"
+  }
+  :local markRule [/ip/firewall/mangle/find where comment=\$markTag]
+  :if ([:len \$markRule] = 0) do={
+    /ip/firewall/mangle/add chain=prerouting in-interface=\$lan src-address-list=\$clients dst-address-list=!dnscomplex-vm dst-address-type=!local action=mark-routing new-routing-mark=dnscomplex passthrough=no disabled=yes comment=\$markTag
+  } else={ /ip/firewall/mangle/set \$markRule in-interface=\$lan dst-address-type=!local disabled=yes }
+  :foreach proto in={"udp";"tcp"} do={
+    :local natTag (\$natPrefix . \$proto)
+    :local dnsRule [/ip/firewall/nat/find where comment=\$natTag]
+    :if ([:len \$dnsRule] = 0) do={
+      /ip/firewall/nat/add chain=dstnat in-interface=\$lan protocol=\$proto dst-port=53 src-address-list=\$clients action=dst-nat to-addresses=$primary_ip to-ports=53 disabled=yes comment=\$natTag
+    } else={ /ip/firewall/nat/set \$dnsRule in-interface=\$lan disabled=yes }
+    # Keep replies to redirected same-LAN clients on the RouterOS connection.
+    :local hairpinTag ("dnscomplex-dns-hairpin-" . \$suffix . "-" . \$proto)
+    :local hairpin [/ip/firewall/nat/find where comment=\$hairpinTag]
+    :if ([:len \$hairpin] = 0) do={
+      /ip/firewall/nat/add chain=srcnat out-interface=\$lan protocol=\$proto src-address=$LAN_CLIENT_IPV4_CIDR src-address-list=\$clients dst-address=$primary_ip dst-address-list=dnscomplex-vm dst-port=53 action=masquerade disabled=yes comment=\$hairpinTag
+    } else={
+      /ip/firewall/nat/set \$hairpin out-interface=\$lan src-address=$LAN_CLIENT_IPV4_CIDR src-address-list=\$clients dst-address=$primary_ip dst-address-list=dnscomplex-vm protocol=\$proto dst-port=53 action=masquerade disabled=yes
+    }
+  }
+}
+EOF
+    append_file /var/lib/dnscomplex/routeros.rsc <<'EOF'
+:foreach entry in=[/system/script/find where name="dnscomplex-ha-reconcile"] do={ /system/script/remove $entry }
+/system/script/add name=dnscomplex-ha-reconcile policy=read,write,test source={
+  :if ([:len [/system/script/job/find where script="dnscomplex-ha-reconcile"]] <= 1) do={
+    :local isReady do={
+      :local probe [/tool/netwatch/find where comment=$1]
+      :if ([:len $probe] != 1) do={ :return false }
+      :if ([/tool/netwatch/get $probe disabled] != false) do={ :return false }
+      :return ([/tool/netwatch/get $probe status] = "up")
+    }
+    :local primaryReady [$isReady "dnscomplex-primary-health-v2"]
+    :local secondaryReady [$isReady "dnscomplex-secondary-health-v2"]
+    :local selectedRoute ""
+    :local selectedIp ""
+    :if ($primaryReady) do={
+      :set selectedRoute "dnscomplex-policy-to-vm-primary"
+    } else={
+      :if ($secondaryReady) do={
+        :set selectedRoute "dnscomplex-policy-to-vm-secondary"
+      }
+    }
+    :local route [/ip/route/find where comment=$selectedRoute and routing-table="dnscomplex"]
+    :if ($selectedRoute != "" && [:len $route] = 1) do={ :set selectedIp [/ip/route/get $route gateway] }
+    :local guards [/ip/firewall/filter/find where comment~"^dnscomplex-strict-guard-(forward|dns-(udp|tcp))\$"]
+    :local marks [/ip/firewall/mangle/find where comment~"^dnscomplex-policy-(to-vm|strict)\$"]
+    :local dns [/ip/firewall/nat/find where comment~"^dnscomplex-force-dns-(strict-)?(udp|tcp)\$"]
+    :local dnsReturn [/ip/firewall/nat/find where comment~"^dnscomplex-dns-hairpin-(normal|strict)-(udp|tcp)\$"]
+    :if ($selectedIp = "") do={
+      /ip/firewall/filter/enable $guards
+      /ip/firewall/mangle/disable $marks
+      /ip/firewall/nat/disable $dns
+      /ip/firewall/nat/disable $dnsReturn
+      /ip/route/disable [/ip/route/find where comment~"^dnscomplex-policy-to-vm-(primary|secondary)\$"]
+    } else={
+      /ip/route/enable $route
+      /ip/firewall/nat/set $dnsReturn dst-address=$selectedIp disabled=no
+      /ip/firewall/nat/set $dns to-addresses=$selectedIp disabled=no
+      /ip/route/disable [/ip/route/find where comment~"^dnscomplex-policy-to-vm-(primary|secondary)\$" and comment!=$selectedRoute]
+      /ip/firewall/mangle/enable $marks
+      /ip/firewall/filter/disable $guards
+    }
+  }
+}
+:local scheduler [/system/scheduler/find where name="dnscomplex-ha-reconcile"]
+:if ([:len $scheduler] = 0) do={
+  /system/scheduler/add name=dnscomplex-ha-reconcile start-time=startup interval=5s policy=read,write,test on-event="/system/script/run dnscomplex-ha-reconcile"
+} else={ /system/scheduler/set $scheduler interval=5s disabled=no on-event="/system/script/run dnscomplex-ha-reconcile" }
+/system/script/run dnscomplex-ha-reconcile
+}
+
+# IPv6 note: keep exactly one RA/default-router source on the LAN.
+EOF
     return 0
   fi
 
@@ -8439,10 +9251,282 @@ curl_bounded() {
     --retry 2 --retry-delay 2 --retry-all-errors "$@"
 }
 
+secret_store_code() {
+  cat <<'DNSCOMPLEX_SECRET_MODULE'
+#!/usr/bin/env python3
+"""Local immutable secret references for dnscomplex configuration and recovery."""
+import argparse
+import hmac
+import os
+from pathlib import Path
+import re
+import secrets
+import shlex
+import stat
+import sys
+import tempfile
+
+
+SECRET_KEYS = frozenset({
+    'AI_IPSEC_USERNAME', 'AI_IPSEC_PASSWORD', 'CN_IPSEC_USERNAME',
+    'CN_IPSEC_PASSWORD', 'DNSCOMPLEX_WEB_PASSWORD', 'AI_XRAY_URI',
+    'CN_XRAY_URI', 'AI_XRAY_OUTBOUND_JSON', 'CN_XRAY_OUTBOUND_JSON',
+})
+REFERENCE = re.compile(r'secret://([A-Z][A-Z0-9_]*)/([a-f0-9]{32})\Z')
+MAX_SECRET_BYTES = 1024 * 1024
+MAX_CONFIG_BYTES = 2 * 1024 * 1024
+
+
+class SecretError(ValueError):
+    """Messages identify the invalid field or boundary, never secret values."""
+
+
+def parse_literal_config(text):
+    lexer = shlex.shlex(text, posix=True)
+    lexer.whitespace_split = True
+    result = {}
+    try:
+        for token in lexer:
+            key, separator, value = token.partition('=')
+            if not separator or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', key):
+                raise SecretError('configuration contains an invalid assignment')
+            result[key] = value
+    except ValueError:
+        raise SecretError('configuration contains invalid literal quoting') from None
+    return result
+
+
+def _read_config_text(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as source:
+            info = os.fstat(source.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_CONFIG_BYTES:
+                raise SecretError('configuration must be a bounded regular file')
+            text = source.read(MAX_CONFIG_BYTES + 1)
+        if len(text) > MAX_CONFIG_BYTES:
+            raise SecretError('configuration exceeds the size limit')
+        return text.decode('utf-8')
+    except (OSError, UnicodeError):
+        raise SecretError('configuration cannot be safely read') from None
+
+
+def read_config(path):
+    return parse_literal_config(_read_config_text(path))
+
+def _store_directory(path, *, create=False):
+    path = Path(path)
+    try:
+        if create:
+            path.mkdir(mode=0o700, parents=False, exist_ok=True)
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        info = os.fstat(fd)
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077):
+            os.close(fd)
+            raise SecretError('secret store must be an owner-only directory')
+        return fd
+    except OSError:
+        raise SecretError('secret store cannot be safely opened') from None
+
+
+def _reference(key, value):
+    match = REFERENCE.fullmatch(value) if isinstance(value, str) else None
+    if not match or match[1] != key or key not in SECRET_KEYS:
+        raise SecretError('secret reference does not match its field')
+    return f'{key}-{match[2]}.secret'
+
+
+def resolve_value(store, key, value):
+    if not isinstance(value, str):
+        raise SecretError('secret must be literal text')
+    if not value.startswith('secret://'):
+        return value
+    filename = _reference(key, value)
+    directory = _store_directory(store)
+    try:
+        fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        with os.fdopen(fd, 'rb') as source:
+            info = os.fstat(source.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or
+                    info.st_mode & 0o077 or info.st_nlink != 1 or info.st_size > MAX_SECRET_BYTES):
+                raise SecretError('secret must be an owned private regular file')
+            raw = source.read(MAX_SECRET_BYTES + 1)
+        if len(raw) > MAX_SECRET_BYTES or b'\0' in raw:
+            raise SecretError('secret content exceeds its format boundary')
+        return raw.decode('utf-8')
+    except (OSError, UnicodeError):
+        raise SecretError('secret reference cannot be safely resolved') from None
+    finally:
+        os.close(directory)
+
+
+def resolve_config(values, store):
+    return {key: resolve_value(store, key, value) if key in SECRET_KEYS else value
+            for key, value in values.items()}
+
+
+def persist_value(store, key, value, previous=''):
+    if key not in SECRET_KEYS or not isinstance(value, str):
+        raise SecretError('unsupported secret field')
+    if value.startswith('secret://'):
+        resolve_value(store, key, value)
+        return value
+    raw = value.encode('utf-8')
+    if len(raw) > MAX_SECRET_BYTES or b'\0' in raw:
+        raise SecretError('secret content exceeds its format boundary')
+    if not value:
+        return ''
+    if previous.startswith('secret://'):
+        old = resolve_value(store, key, previous)
+        if hmac.compare_digest(raw, old.encode('utf-8')):
+            return previous
+    directory = _store_directory(store, create=True)
+    try:
+        identity = secrets.token_hex(16)
+        reference = f'secret://{key}/{identity}'
+        filename = _reference(key, reference)
+        fd = os.open(filename, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600,
+                     dir_fd=directory)
+        try:
+            with os.fdopen(fd, 'wb') as destination:
+                destination.write(raw)
+                destination.flush()
+                os.fsync(destination.fileno())
+            os.fsync(directory)
+        except BaseException:
+            os.unlink(filename, dir_fd=directory)
+            raise
+        return reference
+    except OSError:
+        raise SecretError('secret could not be privately persisted') from None
+    finally:
+        os.close(directory)
+
+
+def migrate_config(config, store, previous=None):
+    config = Path(config)
+    text = _read_config_text(config)
+    values = parse_literal_config(text)
+    old = read_config(previous) if previous is not None and Path(previous).exists() else {}
+    temporary = None
+    published = False
+    created = []
+    try:
+        for key in SECRET_KEYS.intersection(values):
+            original = values[key]
+            reference = persist_value(store, key, original, old.get(key, ''))
+            if reference and not original.startswith('secret://') and reference != old.get(key):
+                created.append(_reference(key, reference))
+            values[key] = reference
+        lines = text.splitlines(keepends=True)
+        rewritten = []
+        index = 0
+        while index < len(lines):
+            block = lines[index]
+            match = re.match(r'([A-Za-z_][A-Za-z0-9_]*)=', block)
+            index += 1
+            if match:
+                while True:
+                    try:
+                        shlex.split(block, comments=True)
+                        break
+                    except ValueError:
+                        if index >= len(lines):
+                            raise SecretError('configuration contains invalid literal quoting') from None
+                        block += lines[index]
+                        index += 1
+                key = match[1]
+                if key in SECRET_KEYS:
+                    value = values[key].replace("'", "'\\''")
+                    block = f"{key}='{value}'\n"
+            rewritten.append(block)
+        fd, temporary = tempfile.mkstemp(dir=config.parent, prefix='.secret-config-')
+        with os.fdopen(fd, 'w', encoding='utf-8') as destination:
+            destination.write(''.join(rewritten))
+            destination.flush()
+            os.fsync(destination.fileno())
+        os.replace(temporary, config)
+        published = True
+        parent = os.open(config.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(parent)
+        finally:
+            os.close(parent)
+    finally:
+        if temporary is not None:
+            Path(temporary).unlink(missing_ok=True)
+        if created and not published:
+            directory = _store_directory(store)
+            try:
+                for filename in created:
+                    os.unlink(filename, dir_fd=directory)
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('command', choices=('migrate', 'resolve-shell'))
+    parser.add_argument('--store', required=True)
+    parser.add_argument('--config')
+    parser.add_argument('--previous')
+    args = parser.parse_args()
+    try:
+        if args.command == 'migrate':
+            if not args.config:
+                raise SecretError('configuration path is required')
+            migrate_config(args.config, args.store, args.previous)
+        else:
+            parts = sys.stdin.buffer.read(MAX_CONFIG_BYTES + 1).split(b'\0')
+            if len(parts) % 2 != 1 or parts[-1] != b'':
+                raise SecretError('invalid secret input framing')
+            values = {}
+            for index in range(0, len(parts) - 1, 2):
+                key, value = parts[index].decode('ascii'), parts[index + 1].decode('utf-8')
+                if key not in SECRET_KEYS or key in values:
+                    raise SecretError('invalid secret input field')
+                values[key] = value
+            resolved = resolve_config(values, args.store)
+            for key, value in resolved.items():
+                print(f'{key}={shlex.quote(value)}')
+    except (SecretError, OSError, UnicodeError):
+        print('secret configuration unavailable or unsafe', file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
+DNSCOMPLEX_SECRET_MODULE
+}
+
+secret_store_cmd() {
+  python3 -c "$(secret_store_code)" "$@"
+}
+
+resolve_config_secret_values() {
+  local store=$1 name resolved needs_resolution=0
+  local -a names=(AI_IPSEC_USERNAME AI_IPSEC_PASSWORD CN_IPSEC_USERNAME CN_IPSEC_PASSWORD
+    DNSCOMPLEX_WEB_PASSWORD AI_XRAY_URI CN_XRAY_URI AI_XRAY_OUTBOUND_JSON CN_XRAY_OUTBOUND_JSON)
+  for name in "${names[@]}"; do
+    export -n "$name"
+    [[ "${!name:-}" != secret://* ]] || needs_resolution=1
+  done
+  ((needs_resolution == 1)) || return 0
+  resolved=$(
+    for name in "${names[@]}"; do printf '%s\0%s\0' "$name" "${!name:-}"; done |
+      secret_store_cmd resolve-shell --store "$store"
+  ) || return $?
+  # Only fixed field names and shlex-quoted literals are emitted by the helper.
+  eval "$resolved"
+}
+
 load_config() {
   [[ -r "$CONFIG" ]] || die "missing $CONFIG"
   # shellcheck source=/dev/null
   . "$CONFIG"
+  resolve_config_secret_values "${DNSCOMPLEX_SECRET_STORE:-${FS_ROOT%/}/etc/dnscomplex/secrets}" || return $?
   : "${DEPLOY_MODE:=vlan-gateway}"
   : "${DEFAULT_DNS_UPSTREAMS:=https://cloudflare-dns.com/dns-query tls://1.1.1.1 https://dns.google/dns-query tls://dns.google}"
   : "${DEFAULT_DNS_STRATEGY:=prefer_ipv6}"
@@ -8485,6 +9569,9 @@ load_config() {
   : "${CN_XRAY_OUTBOUND_JSON:=}"
   : "${DNSCOMPLEX_WEB_LISTEN:=127.0.0.1}"
   : "${DNSCOMPLEX_WEB_PORT:=8088}"
+  : "${DNSCOMPLEX_WEB_HTTPS_PORT:=8443}"
+  : "${DNSCOMPLEX_WEB_TLS_MODE:=managed}"
+  : "${DNSCOMPLEX_WEB_ACCESS_CIDRS:=}"
   : "${DNSCOMPLEX_WEB_PASSWORD:=dnscomplex}"
   : "${DNSCOMPLEX_METRICS_LISTEN:=0.0.0.0}"
   : "${DNSCOMPLEX_METRICS_PORT:=9108}"
@@ -8607,6 +9694,9 @@ AI_XRAY_OUTBOUND_JSON
 CN_XRAY_OUTBOUND_JSON
 DNSCOMPLEX_WEB_LISTEN
 DNSCOMPLEX_WEB_PORT
+DNSCOMPLEX_WEB_HTTPS_PORT
+DNSCOMPLEX_WEB_TLS_MODE
+DNSCOMPLEX_WEB_ACCESS_CIDRS
 DNSCOMPLEX_WEB_PASSWORD
 DNSCOMPLEX_METRICS_LISTEN
 DNSCOMPLEX_METRICS_PORT
@@ -8925,8 +10015,68 @@ EOF
   fi
 }
 
+adguard_runtime_auth_users_yaml() {
+  local source=$1
+  DNSCOMPLEX_WEB_PASSWORD=${DNSCOMPLEX_WEB_PASSWORD:-} python3 - "$source" <<'PY'
+import os, re, stat, sys
+from pathlib import Path
+import bcrypt, yaml
+
+class UniqueLoader(yaml.SafeLoader): pass
+class ConfigDumper(yaml.SafeDumper):
+    def increase_indent(self, flow=False, indentless=False): return super().increase_indent(flow, False)
+def mapping(loader, node, deep=False):
+    result = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        if key in result: raise ValueError("duplicate YAML key")
+        result[key] = loader.construct_object(value_node, deep=deep)
+    return result
+UniqueLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, mapping)
+path = Path(sys.argv[1]); users = []
+if path.exists():
+    if not stat.S_ISREG(path.lstat().st_mode): raise SystemExit(1)
+    try: config = yaml.load(path.read_text(encoding="utf-8"), Loader=UniqueLoader)
+    except Exception: raise SystemExit(1)
+    if not isinstance(config, dict): raise SystemExit(1)
+    if "users" in config:
+        users = config["users"]
+        if not isinstance(users, list): raise SystemExit(1)
+for user in users:
+    if not isinstance(user, dict): raise SystemExit(1)
+    name, encoded = user.get("name"), user.get("password")
+    if not isinstance(name, str) or not name or len(name) > 128 or any(ord(c) < 32 for c in name): raise SystemExit(1)
+    if not isinstance(encoded, str) or not re.fullmatch(r"\$2[aby]\$(?:0[4-9]|[12][0-9]|3[01])\$[./A-Za-z0-9]{53}", encoded): raise SystemExit(1)
+if len({user["name"] for user in users}) != len(users): raise SystemExit(1)
+if not users:
+    password = os.environ.get("DNSCOMPLEX_WEB_PASSWORD", "").encode("utf-8")
+    if not 8 <= len(password) <= 72: raise SystemExit(1)
+    users = [{"name": "admin", "password": bcrypt.hashpw(password, bcrypt.gensalt(rounds=12)).decode("ascii")}]
+sys.stdout.write(yaml.dump({"users": users}, Dumper=ConfigDumper, sort_keys=False, allow_unicode=True))
+PY
+}
+
+normalize_adguard_users_config() {
+  local input=$1 output=$2 users_file=$3
+  awk -v users_file="$users_file" '
+    BEGIN {
+      while ((getline line < users_file) > 0) block = block line ORS
+      close(users_file)
+    }
+    /^users:[[:space:]]*(\[\])?[[:space:]]*$/ {
+      printf "%s", block
+      inserted = 1
+      skip = 1
+      next
+    }
+    skip && /^[^[:space:]#]/ { skip = 0 }
+    !skip { print }
+    END { if (!inserted) printf "%s", block }
+  ' "$input" >"$output"
+}
+
 render_adguard_runtime() {
-  local tmp rules allow_rules merged normalized cache_normalized adguard_config
+  local tmp rules allow_rules merged normalized cache_normalized adguard_config users
   adguard_config=$(fs_path /etc/AdGuardHome/AdGuardHome.yaml)
   tmp=$(mktemp)
   rules=$(mktemp)
@@ -8934,10 +10084,12 @@ render_adguard_runtime() {
   merged=$(mktemp)
   normalized=$(mktemp)
   cache_normalized=$(mktemp)
+  users=$(mktemp)
+  adguard_runtime_auth_users_yaml "$adguard_config" >"$users"
   write_adguard_upstream_rules >"$rules"
   write_adguard_allow_rules >"$allow_rules"
 
-  if [[ -s "$adguard_config" ]] && grep -q '^  upstream_dns:' "$adguard_config"; then
+  if [[ -s "$adguard_config" ]] && grep -q '^dns:[[:space:]]*$' "$adguard_config"; then
     awk -v rules="$rules" '
       BEGIN {
         while ((getline line < rules) > 0) {
@@ -8945,18 +10097,31 @@ render_adguard_runtime() {
         }
         close(rules)
       }
-      /^  upstream_dns:/ {
+      /^dns:[[:space:]]*$/ {
+        in_dns = 1
         print
+        next
+      }
+      in_dns && /^  upstream_dns:/ {
+        print "  upstream_dns:"
         printf "%s", block
+        inserted = 1
         skip = 1
         next
       }
-      skip && /^  bootstrap_dns:/ {
+      skip && /^  [^[:space:]#][^:]*:/ {
         skip = 0
-        print
-        next
+      }
+      skip && /^[^[:space:]#]/ { skip = 0 }
+      in_dns && !inserted && /^[^[:space:]#]/ {
+        printf "  upstream_dns:\n%s", block
+        inserted = 1
+        in_dns = 0
       }
       !skip { print }
+      END {
+        if (in_dns && !inserted) printf "  upstream_dns:\n%s", block
+      }
     ' "$adguard_config" >"$tmp"
   else
     {
@@ -9046,12 +10211,14 @@ EOF
   mv "$normalized" "$tmp"
   normalize_adguard_cache_config "$tmp" "$cache_normalized"
   mv "$cache_normalized" "$tmp"
+  normalize_adguard_users_config "$tmp" "$normalized" "$users"
+  mv "$normalized" "$tmp"
   merge_adguard_user_rules "$tmp" "$merged" "$allow_rules"
   local auth auth_rc=0
   auth=$(fs_path /usr/local/lib/dnscomplex-config/adguard-auth.py)
   printf '%s' "$DNSCOMPLEX_WEB_PASSWORD" | python3 "$auth" \
-    --candidate "$merged" --existing "$adguard_config" --output "$adguard_config" || auth_rc=$?
-  rm -f "$tmp" "$rules" "$allow_rules" "$merged" "$normalized" "$cache_normalized"
+    --preserve-filtering --candidate "$merged" --existing "$adguard_config" --output "$adguard_config" || auth_rc=$?
+  rm -f "$tmp" "$rules" "$allow_rules" "$merged" "$normalized" "$cache_normalized" "$users"
   return "$auth_rc"
 }
 
@@ -9305,6 +10472,9 @@ write_config_values() {
     write_env_var CN_XRAY_OUTBOUND_JSON "$CN_XRAY_OUTBOUND_JSON" || return $?
     write_env_var DNSCOMPLEX_WEB_LISTEN "$DNSCOMPLEX_WEB_LISTEN" || return $?
     write_env_var DNSCOMPLEX_WEB_PORT "$DNSCOMPLEX_WEB_PORT" || return $?
+    write_env_var DNSCOMPLEX_WEB_HTTPS_PORT "$DNSCOMPLEX_WEB_HTTPS_PORT" || return $?
+    write_env_var DNSCOMPLEX_WEB_TLS_MODE "$DNSCOMPLEX_WEB_TLS_MODE" || return $?
+    write_env_var DNSCOMPLEX_WEB_ACCESS_CIDRS "$DNSCOMPLEX_WEB_ACCESS_CIDRS" || return $?
 	    write_env_var DNSCOMPLEX_WEB_PASSWORD "$DNSCOMPLEX_WEB_PASSWORD" || return $?
 	    write_env_var DNSCOMPLEX_METRICS_LISTEN "$DNSCOMPLEX_METRICS_LISTEN" || return $?
 	    write_env_var DNSCOMPLEX_METRICS_PORT "$DNSCOMPLEX_METRICS_PORT" || return $?
@@ -9343,9 +10513,11 @@ write_config_cmd() {
   need_root || return $?
   local tmp rc=0
   mkdir -p "$(dirname "$CONFIG")" || return $?
+  mkdir -p "${FS_ROOT%/}/etc/dnscomplex" || return $?
   tmp=$(mktemp "$(dirname "$CONFIG")/.config.env.XXXXXX") || return $?
   write_config_values >"$tmp" || rc=$?
   if ((rc == 0)); then chmod 0600 "$tmp" || rc=$?; fi
+  if ((rc == 0)); then secret_store_cmd migrate --config "$tmp" --previous "$CONFIG" --store "${DNSCOMPLEX_SECRET_STORE:-${FS_ROOT%/}/etc/dnscomplex/secrets}" || rc=$?; fi
   if ((rc == 0)); then mv -f "$tmp" "$CONFIG" || rc=$?; fi
   rm -f -- "$tmp"
   return "$rc"
@@ -9384,7 +10556,7 @@ Commands:
   set-update-time HH:MM
   refresh-nftsets
   refresh-cn-overrides [DOMAIN ...]
-  trace-domain DOMAIN
+  trace-domain [--policy-only] DOMAIN
   probe-egress --profile default|ai|cn --protocol tcp|udp-echo|mtproto --host HOST [--port PORT] [--timeout SECONDS]
   test-dns
   test-ipsec
@@ -9399,7 +10571,7 @@ Commands:
   validate-config [--json] ENV_FILE
   apply-config ENV_FILE
   apply-config-json JSON_FILE
-  render-config [--redacted]
+  render-config [--redacted|--raw]
   support-bundle [--output PATH] [--include-logs minimal|standard|full]
   backup [OUTPUT_TAR_GZ]
   restore INPUT_TAR_GZ
@@ -9913,10 +11085,10 @@ geosite_prune_obsolete_remote_rulesets() {
 geosite_dns_handoff_start() {
   local helper
   helper=$(fs_path /usr/local/lib/dnscomplex-config/dns-handoff.sh)
+  [[ -r "$helper" ]] || die "DNS handoff helper is missing"
   source "$helper"
-  # The installer already owns a handoff during its geosite transaction.
   if nft list chain inet dnscomplex_dns_upgrade ingress >/dev/null 2>&1; then
-    wait_upgrade_dns 53 +notcp && wait_upgrade_dns 53 +tcp ||
+    wait_upgrade_dns 53 +notcp example.com && wait_upgrade_dns 53 +tcp example.com ||
       die "existing DNS handoff is not ready"
     return 0
   fi
@@ -9927,13 +11099,25 @@ geosite_dns_handoff_finish() {
   finish_upgrade_dns_handoff
 }
 
+geosite_local_ruleset_autoreload_supported() {
+  local version
+  version=$(sing-box version 2>/dev/null | awk '/^sing-box version / { print $3; exit }') || return 1
+  version=${version#v}
+  [[ "$version" =~ ^[0-9]+\.[0-9]+([.]|$) ]] || return 1
+  awk -v version="$version" 'BEGIN {
+    split(version, part, ".")
+    exit !(part[1] > 1 || (part[1] == 1 && part[2] >= 10))
+  }'
+}
+
 geosite_update_transaction() (
   set -e
   local prepare_only=0 live_fs_root=${FS_ROOT:-} live_config=${CONFIG:-}
   local live_base=${BASE:-} live_geo=${GEO_DIR:-} live_dlc=${DLC_DIR:-}
   local live_root stage_dir stage_root candidate_config manifest_file snapshot
-  local rel rc=0 copy_rel changed_manifest candidate_hash live_hash
-  local adguard_changed=0 adguard_restart_attempted=0
+  local rel changed=0 rc=0 copy_rel adguard_changed=0 ruleset_changed=0
+  local adguard_restart_attempted=0 singbox_restart_attempted=0 handoff_started=0
+  local changed_manifest candidate_hash live_hash
   local dns_handoff="" dns_handoff_active=0
   local -a dns_handoff_pids=()
   [[ "${1:-}" == "--prepare-only" ]] && prepare_only=1
@@ -9945,7 +11129,9 @@ geosite_update_transaction() (
   stage_root="$stage_dir/root"
   mkdir -p "$stage_root"
   geosite_cleanup() {
-    if [[ -n "$dns_handoff" ]]; then cleanup_upgrade_dns_handoff; fi
+    if [[ -n "$dns_handoff" && "$dns_handoff_active" == 0 ]]; then
+      cleanup_upgrade_dns_handoff || warn "DNS handoff cleanup failed"
+    fi
     rm -rf -- "$stage_dir"
   }
   trap geosite_cleanup EXIT
@@ -9980,7 +11166,9 @@ geosite_update_transaction() (
   candidate_config="$stage_root/etc/sing-box/geosite-preflight.json"
   geosite_candidate_config "$live_root/etc/sing-box/config.json" "$stage_root" "$candidate_config"
   sing-box check -c "$candidate_config"
-  /opt/AdGuardHome/AdGuardHome --check-config -c "$stage_root/etc/AdGuardHome/AdGuardHome.yaml"
+  mkdir -p "$stage_dir/adguard-check"
+  /opt/AdGuardHome/AdGuardHome --check-config \
+    -c "$stage_root/etc/AdGuardHome/AdGuardHome.yaml" -w "$stage_dir/adguard-check"
   validate_smartdns_config_cmd
 
   manifest_file="$stage_dir/artifacts.txt"
@@ -9998,10 +11186,16 @@ geosite_update_transaction() (
       mkdir -p "$(dirname "$snapshot/$rel")"
       cp -a -- "$live_root/$rel" "$snapshot/$rel"
     fi
-    printf '%s\n' "$rel" >>"$changed_manifest"
-    if [[ "$rel" == etc/AdGuardHome/AdGuardHome.yaml ]] &&
+    if [[ "$candidate_hash" != "$live_hash" ]]; then
+      changed=1
+      printf '%s\n' "$rel" >>"$changed_manifest"
+      if [[ "$rel" == etc/AdGuardHome/AdGuardHome.yaml ]] &&
        ! cmp -s "$stage_root/$rel" "$live_root/$rel"; then
-      adguard_changed=1
+        adguard_changed=1
+      fi
+      case "$rel" in
+        var/lib/dnscomplex/geosite/*.srs) ruleset_changed=1 ;;
+      esac
     fi
   done <"$manifest_file"
 
@@ -10022,44 +11216,66 @@ geosite_update_transaction() (
   BASE=$live_base
   GEO_DIR=$live_geo
   DLC_DIR=$live_dlc
-  if (( adguard_changed && prepare_only == 0 )); then
-    geosite_dns_handoff_start
+  if (( adguard_changed == 1 && prepare_only == 0 )); then
+    geosite_dns_handoff_start || rc=$?
+    if (( rc == 0 )); then handoff_started=1; fi
   fi
   while IFS= read -r rel; do
     [[ -n "$rel" ]] || continue
+    (( rc == 0 )) || break
+    if [[ "$(geosite_artifact_fingerprint "$stage_root/$rel")" == \
+          "$(geosite_artifact_fingerprint "$live_root/$rel")" ]]; then
+      continue
+    fi
     if ! geosite_publish_artifact "$stage_root" "$live_root" "$rel"; then
       rc=1
       break
     fi
   done <"$changed_manifest"
   if (( rc == 0 && prepare_only == 0 )); then
-    # sing-box watches atomically published local SRS files. SmartDNS and
-    # sing-box configuration do not change in this transaction.
-    if (( adguard_changed )); then
-      wait_upgrade_dns_drain 53 || return 1
-      adguard_restart_attempted=1
-      systemctl restart AdGuardHome || rc=$?
+    if (( adguard_changed == 1 )); then
+      wait_upgrade_dns_drain 53 || rc=$?
+      if (( rc == 0 )); then
+        adguard_restart_attempted=1
+        systemctl restart AdGuardHome || rc=$?
+      fi
     fi
-    if (( rc == 0 )); then wait_dns_ready || rc=$?; fi
+    if (( rc == 0 && ruleset_changed == 1 )) && ! geosite_local_ruleset_autoreload_supported; then
+      singbox_restart_attempted=1
+      systemctl restart sing-box || rc=$?
+    fi
+    if (( rc == 0 )); then
+      wait_dns_ready || rc=$?
+    fi
   fi
+  if (( rc == 0 && handoff_started == 1 )); then geosite_dns_handoff_finish || rc=$?; fi
   if (( rc != 0 )); then
     geosite_restore_snapshot "$snapshot" "$live_root" "$changed_manifest" || {
       warn "geosite rollback failed; previous artifacts may need manual recovery"
       return 1
     }
-    if (( adguard_restart_attempted )); then
-      if ! systemctl restart AdGuardHome || ! wait_dns_ready; then
-        warn "geosite rollback restored files but AdGuard DNS did not recover"
-        return 1
+    if (( prepare_only == 0 && (adguard_restart_attempted == 1 || singbox_restart_attempted == 1) )); then
+      if (( adguard_restart_attempted == 1 )); then
+        systemctl restart AdGuardHome || {
+          warn "geosite rollback restored files but AdGuardHome did not restart"
+          return 1
+        }
       fi
+      if (( singbox_restart_attempted == 1 )); then
+        systemctl restart sing-box || {
+          warn "geosite rollback restored files but sing-box did not restart"
+          return 1
+        }
+      fi
+      wait_dns_ready || {
+        warn "geosite rollback restored files but DNS readiness failed"
+        return 1
+      }
     fi
-    if (( adguard_restart_attempted )); then
-      geosite_dns_handoff_finish
+    if (( handoff_started == 1 )); then
+      geosite_dns_handoff_finish || warn "primary DNS remains unavailable; standby guard will retry recovery"
     fi
     return "$rc"
-  fi
-  if (( adguard_restart_attempted )); then
-    geosite_dns_handoff_finish
   fi
   if (( prepare_only == 0 )); then
     refresh_nftsets_cmd || warn "nftset refresh failed after geosite update"
@@ -10809,31 +12025,50 @@ profile_egress_gate_is_open() {
   fi
 }
 
+xray_start_listener_ready() {
+  local pid=$1 port=$2 deadline=$3
+  [[ "$pid" =~ ^[1-9][0-9]*$ && "$port" =~ ^[1-9][0-9]{0,4}$ ]] || return 1
+  [[ "$(systemctl show --property=MainPID --value xray-dnscomplex)" == "$pid" ]] || return 1
+  while ((SECONDS < deadline)) && kill -0 "$pid" 2>/dev/null; do
+    if ss -H -ltnp "sport = :$port" | grep -F "pid=$pid," >/dev/null; then
+      return 0
+    fi
+    sleep .1
+  done
+  return 1
+}
+
 egress_ready_cmd() {
   need_root
-  local action=${1:-} profile mode state port pid attempt failed=0
+  local action=${1:-} profile mode state port pid attempt failed=0 ready deadline=$((SECONDS + 5))
   case "$action" in
-    xray)
+    xray|xray-start)
       for profile in ai cn; do
         mode=$(profile_egress_mode "$profile")
         if [[ "$mode" == "xray" ]]; then
-          state=$(systemctl is-active xray-dnscomplex 2>/dev/null || true)
-          if [[ "$state" == activating ]]; then
-            port=$XRAY_AI_SOCKS_PORT
-            [[ "$profile" != cn ]] || port=$XRAY_CN_SOCKS_PORT
-            pid=$(systemctl show xray-dnscomplex -p MainPID --value)
-            if [[ "$pid" =~ ^[1-9][0-9]*$ ]]; then
-              # ExecStartPost must finish before the unit can become active.
-              for ((attempt = 0; attempt < 20; attempt++)); do
-                if ss -H -ltnp "sport = :$port" | grep -Fq "pid=$pid,"; then
-                  state=active
-                  break
-                fi
-                sleep .1
-              done
+          ready=0
+          if [[ "$action" == xray-start ]]; then
+            [[ "$profile" == ai ]] && port=$XRAY_AI_SOCKS_PORT || port=$XRAY_CN_SOCKS_PORT
+            xray_start_listener_ready "${2:-}" "$port" "$deadline" && ready=1
+          else
+            state=$(systemctl is-active xray-dnscomplex 2>/dev/null || true)
+            if [[ "$state" == activating ]]; then
+              port=$XRAY_AI_SOCKS_PORT
+              [[ "$profile" != cn ]] || port=$XRAY_CN_SOCKS_PORT
+              pid=$(systemctl show xray-dnscomplex -p MainPID --value)
+              if [[ "$pid" =~ ^[1-9][0-9]*$ ]]; then
+                for ((attempt = 0; attempt < 20; attempt++)); do
+                  if ss -H -ltnp "sport = :$port" | grep -Fq "pid=$pid,"; then
+                    state=active
+                    break
+                  fi
+                  sleep .1
+                done
+              fi
             fi
+            [[ "$state" == active ]] && ready=1
           fi
-          if [[ "$state" == active ]]; then
+          if ((ready)); then
             profile_egress_gate_open "$profile" || failed=1
           else
             profile_egress_gate_clear "$profile"
@@ -10852,7 +12087,7 @@ egress_ready_cmd() {
       done
       ;;
     *)
-      die "usage: dnscomplex egress-ready xray|clear-xray"
+      die "usage: dnscomplex egress-ready xray|xray-start MAINPID|clear-xray"
       ;;
   esac
 }
@@ -11193,6 +12428,14 @@ inspect_ipsec_policy_rule() {
       else
         rule_matches=0
       fi
+    fi
+    # sing-box's default auto_redirect fallback is below both profile rules.
+    # The route/device/VIP checks still have to pass before any profile opens.
+    if [[ "$table_token" == 2022 && "${SINGBOX_AUTO_REDIRECT_OUTPUT_MARK_DEC:-}" == 8228 ]] &&
+       ((priority_value == 32768 && expected_priority_value < priority_value &&
+         negated == 1 && selector_unrestricted == 1 && action_unmodified == 1 &&
+         mark_value == 0x2024 && mask_value == 0x2025 && expected_table_value != 2022)); then
+      continue
     fi
     if ((priority_value < expected_priority_value && rule_matches == 1)); then
       IPSEC_RULE_HIGHER_CONFLICT=1
@@ -11817,13 +13060,13 @@ run_swanctl_bounded() {
 ipsec_ready_cmd() {
   need_root
   local timeout_seconds=${DNSCOMPLEX_IPSEC_BOOT_TIMEOUT:-90}
-  local deadline profile selected=0 remaining
+  local deadline profile selected=0 remaining service_mode=${DNSCOMPLEX_SERVICE_MODE:-0}
   [[ "$timeout_seconds" =~ ^[0-9]+$ ]] && ((timeout_seconds >= 1 && timeout_seconds <= 110)) ||
     die "DNSCOMPLEX_IPSEC_BOOT_TIMEOUT must be 1-110 seconds at runtime"
 
   for profile in ai cn; do
     if profile_uses_ipsec "$profile"; then
-      profile_egress_gate_clear "$profile"
+      profile_egress_gate_clear "$profile" || return 1
       selected=1
     fi
   done
@@ -11853,24 +13096,34 @@ ipsec_ready_cmd() {
         return 1
       }
       remaining=$REPLY
-      # The loaded start action can install the child before our initiation.
+      if [[ "$service_mode" == 1 && "$remaining" -gt 15 ]]; then
+        remaining=15
+      fi
       if ! run_swanctl_bounded "$remaining" --initiate --child "$profile" &&
          ! ipsec_child_ready "$profile"; then
         warn "$profile IPsec child could not be initiated"
+        if [[ "$service_mode" == 1 ]] && ipsec_deadline_remaining "$deadline"; then
+          continue
+        fi
         return 1
       fi
     fi
-    while ! ipsec_child_ready "$profile"; do
-      if ! ipsec_deadline_remaining "$deadline"; then
-        warn "$profile IPsec child did not obtain an established SA and virtual IPv4"
-        return 1
+    if [[ "$service_mode" == 1 ]]; then
+      if ! ipsec_child_ready "$profile"; then
+        warn "$profile IPsec child is not ready; leaving its gate closed for the watchdog"
+        ipsec_deadline_remaining "$deadline" || return 1
+        continue
       fi
-      sleep 1
-    done
-    ipsec_deadline_remaining "$deadline" || {
-      warn "$profile IPsec readiness deadline expired before acceptance"
-      return 1
-    }
+    else
+      while ! ipsec_child_ready "$profile"; do
+        if ! ipsec_deadline_remaining "$deadline"; then
+          warn "$profile IPsec child did not obtain an established SA and virtual IPv4"
+          return 1
+        fi
+        sleep 1
+      done
+    fi
+    ipsec_deadline_remaining "$deadline" || return 1
     log "$profile IPsec child is established with a virtual IPv4"
   done
 }
@@ -12889,7 +14142,7 @@ ipsec_startup_complete() {
 
 routes_cmd() (
   need_root
-  local action=${1:-} profile
+  local action=${1:-} profile rc
   case "$action" in
     up|down) ;;
     *) die "usage: dnscomplex routes up|down" ;;
@@ -12899,7 +14152,6 @@ routes_cmd() (
   flock -w 40 7 || return 1
   case "$action" in
     up)
-      : >"$RUN_DIR/ipsec-startup.pending" || return 1
       profile_egress_gate_clear ai || return 1
       profile_egress_gate_clear cn || return 1
       for profile in ai cn; do
@@ -12910,9 +14162,24 @@ routes_cmd() (
       sync_ipsec_nat || return 1
       sync_singbox_ipsec_bind_addresses || return 1
       watchdog_budget_start || return 1
-      # Default transparent egress is independent of the IPsec profile gates.
-      lan_alias_reconcile_cmd || return 1
-      ipsec_startup_complete || return 1
+      if [[ "${HA_MODE:-single}" != single ]]; then
+        # Independent peer probes preserve the healthy profile when the other
+        # verified profile is locally unavailable during dual-gateway startup.
+        rm -f -- "$RUN_DIR/ipsec-startup.pending" || return 1
+        if repair_policy_routes_if_needed; then
+          :
+        else
+          rc=$?
+          [[ "${DNSCOMPLEX_SERVICE_MODE:-0}" == 1 && "$rc" == 2 ]] || return 1
+        fi
+        lan_alias_reconcile_cmd || return 1
+      else
+        # Single-gateway startup keeps ordinary routing ready while both
+        # selected IPsec profiles collect the two required deferred proofs.
+        : >"$RUN_DIR/ipsec-startup.pending" || return 1
+        lan_alias_reconcile_cmd || return 1
+        ipsec_startup_complete || return 1
+      fi
       ;;
     down)
       lan_alias_close_cmd || return 1
@@ -13029,256 +14296,364 @@ probe_egress_cmd() {
 }
 
 trace_domain_cmd() {
-  [[ $# -eq 1 ]] || die "usage: dnscomplex trace-domain DOMAIN"
-  python3 - "$1" "$(fs_path /etc/sing-box/config.json)" "$FS_ROOT" <<'TRACE_DOMAIN'
+  local policy_only=0
+  if [[ ${1:-} == --policy-only ]]; then
+    policy_only=1
+    shift
+  fi
+  [[ $# -eq 1 ]] || die "usage: dnscomplex trace-domain [--policy-only] DOMAIN"
+  python3 - "$1" "$policy_only" <<'PY'
 import ipaddress
 import json
+import os
 from pathlib import Path
 import re
 import resource
+import signal
 import subprocess
 import sys
 import tempfile
 import time
 
-domain, config_path, root = sys.argv[1:]
-domain = (domain[:-1] if domain.endswith('.') else domain).lower()
-if (not domain or len(domain) > 253 or not all(
-        re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', label)
-        for label in domain.split('.'))):
-    raise SystemExit('invalid domain name')
+# This is a read-only policy diagnostic, not a connection or an egress probe.
+LIMIT = 8 * 1024 * 1024
+DEADLINE = time.monotonic() + 12
+ROOT = os.environ.get('DNSCOMPLEX_FS_ROOT', '').rstrip('/')
+raw = sys.argv[1]
+domain = raw[:-1] if raw.endswith('.') else raw
+domain = domain.lower()
+valid = bool(domain) and len(domain) <= 253 and all(
+    re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', label, re.ASCII)
+    for label in domain.split('.'))
 try:
     ipaddress.ip_address(domain)
+    valid = False
 except ValueError:
     pass
-else:
-    raise SystemExit('trace-domain requires a domain, not an IP address')
+if not valid:
+    print('error=invalid-domain\nrecommended_action=use a DNS hostname without a scheme, port or IP address')
+    sys.exit(2)
 
-deadline = time.monotonic() + 20
-limit = 8 * 1024 * 1024
-warnings = []
+def fs(path):
+    return Path(ROOT + path) if ROOT and path.startswith('/') else Path(path)
 
-def read_json(path):
-    with Path(path).open('rb') as stream:
-        data = stream.read(limit+1)
-    if len(data) > limit:
-        raise ValueError('diagnostic input exceeds bound')
-    return json.loads(data)
+def child_limits():
+    resource.setrlimit(resource.RLIMIT_FSIZE, (LIMIT, LIMIT))
 
-def run(argv, cap=2):
-    remaining = deadline-time.monotonic()
+def run(args, seconds=1):
+    """All writers share one deadline and bounded private output files."""
+    remaining = DEADLINE - time.monotonic()
     if remaining <= 0:
         return None
-    with tempfile.TemporaryFile() as output:
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
         try:
-            def bound_files():
-                resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
-            result = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=output,
-                                    stderr=subprocess.DEVNULL, timeout=min(cap, remaining),
-                                    preexec_fn=bound_files)
-        except (OSError, subprocess.TimeoutExpired):
+            proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                                    start_new_session=True, preexec_fn=child_limits)
+        except OSError:
             return None
-        if result.returncode or output.tell() > limit:
+        try:
+            proc.wait(timeout=min(seconds, remaining))
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
             return None
-        output.seek(0)
-        return output.read(limit).decode(errors='replace')
+        if proc.returncode or out.tell() >= LIMIT or err.tell() >= LIMIT:
+            return None
+        out.seek(0)
+        return out.read(LIMIT).decode('utf-8', errors='replace')
 
-def combine(values, mode):
-    if mode == 'and':
-        return False if False in values else (None if None in values else True)
-    return True if True in values else (None if None in values else False)
+def read_json(path):
+    with path.open('rb') as stream:
+        data = stream.read(LIMIT + 1)
+    if len(data) > LIMIT:
+        raise ValueError('input limit')
+    return json.loads(data)
 
-def match(rule):
-    if not isinstance(rule, dict):
-        return None
-    if rule.get('type') == 'logical':
-        if rule.get('mode') not in ('and', 'or') or not isinstance(rule.get('rules'), list):
-            return None
-        value = combine([match(item) for item in rule['rules']], rule['mode'])
-    else:
-        values = []
-        for key in ('domain', 'domain_suffix', 'domain_keyword'):
-            entries = rule.get(key, [])
-            if isinstance(entries, str):
-                entries = [entries]
-            if not isinstance(entries, list) or not all(isinstance(item, str) for item in entries):
-                return None
-            for entry in entries:
-                entry = entry.lower()
-                if key == 'domain':
-                    values.append(domain == entry)
-                elif key == 'domain_suffix':
-                    values.append(domain == entry.lstrip('.') or domain.endswith('.'+entry.lstrip('.')))
-                else:
-                    values.append(entry in domain)
-        # Do not emulate RE2/AdGuard/IP rules with different Python semantics.
-        unsupported = set(rule)-{'type', 'invert', 'domain', 'domain_suffix', 'domain_keyword'}
-        has_regex = bool(rule.get('domain_regex'))
-        value = combine(values + ([None] if has_regex else []), 'or') if values or has_regex else None
-        if unsupported-{'domain_regex'}:
-            value = None
-    return (not value) if rule.get('invert') and value is not None else value
+def values(value):
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, list) and all(isinstance(item, str) for item in value):
+        return value
+    raise ValueError('invalid condition')
 
-profile, source, outbound = 'unknown', 'insufficient-rule-evidence', 'unknown'
-matches = []
-try:
-    config = read_json(config_path)
-    route = config['route']
-    sets = {item['tag']: item for item in route['rule_set']}
-    cache = {}
-    def set_match(tag):
-        if tag in cache:
-            return cache[tag]
-        spec = sets[tag]
-        if spec.get('type') != 'local':
+def any_match(results):
+    return True if True in results else None if None in results else False
+
+def all_match(results):
+    return False if False in results else None if None in results else True
+
+cache = {}
+definitions = {}
+steps = 0
+transport_policy = False
+
+def rule_set(tag, work):
+    if tag not in cache:
+        # A cycle, remote set, missing or unreadable artifact is unknown.
+        cache[tag] = None
+        entry = definitions.get(tag)
+        if not isinstance(entry, dict) or entry.get('type') != 'local':
             return None
-        path = Path(root + spec['path']) if root else Path(spec['path'])
-        if spec.get('format') == 'source' or path.suffix == '.json':
-            data = read_json(path)
-        else:
-            with tempfile.TemporaryDirectory(prefix='dnscomplex-trace-') as td:
-                target = Path(td)/'rule.json'
-                if run(['sing-box', 'rule-set', 'decompile', '--output', str(target), str(path)]) is None:
+        path = entry.get('path')
+        if not isinstance(path, str):
+            return None
+        try:
+            if entry.get('format', 'binary') == 'source':
+                data = read_json(fs(path))
+            elif entry.get('format', 'binary') == 'binary':
+                target = Path(work) / ('rules-' + str(len(cache)) + '.json')
+                if run(['sing-box', 'rule-set', 'decompile', '--output', str(target), str(fs(path))], 2) is None:
                     return None
                 data = read_json(target)
-        if data.get('version') not in (1, 2, 3) or not isinstance(data.get('rules'), list):
+            else:
+                return None
+            if (not isinstance(data, dict) or data.get('version') not in (1, 2, 3)
+                    or not isinstance(data.get('rules'), list)):
+                return None
+            cache[tag] = any_match([match(item, work) for item in data['rules']])
+        except (OSError, ValueError, TypeError, RecursionError):
+            pass
+    return cache[tag]
+
+def match(rule, work, route=False):
+    global steps
+    steps += 1
+    if steps > 100000 or time.monotonic() >= DEADLINE or not isinstance(rule, dict):
+        return None
+    metadata = {'type', 'invert'} | ({'action', 'outbound'} if route else set())
+    kind = rule.get('type', 'default')
+    if kind == 'logical':
+        if (set(rule) - metadata - {'mode', 'rules'} or not isinstance(rule.get('rules'), list)
+                or not rule['rules'] or rule.get('mode') not in ('and', 'or')):
             return None
-        cache[tag] = combine([match(rule) for rule in data['rules']], 'or')
-        return cache[tag]
-    uncertain = False
-    selected = False
-    for rule in route['rules']:
-        if rule.get('action') != 'route' or 'rule_set' not in rule:
-            continue
-        tags = rule['rule_set'] if isinstance(rule['rule_set'], list) else [rule['rule_set']]
+        results = [match(item, work) for item in rule['rules']]
+        result = all_match(results) if rule['mode'] == 'and' else any_match(results)
+    elif kind == 'default':
+        supported = {'domain', 'domain_suffix', 'domain_keyword', 'rule_set'}
+        # Nonempty unknown fields can alter the match even when a known domain
+        # predicate is false. Never turn unimplemented semantics into default.
+        if any(value not in (None, [], '', False) for key, value in rule.items()
+               if key not in metadata | supported):
+            return None
+        domain_results = []
         try:
-            value = combine([set_match(tag) for tag in tags], 'or')
-        except (OSError, ValueError, KeyError, TypeError):
-            value = None
-        if set(rule)-{'rule_set', 'action', 'outbound'} and value is not False:
-            value = None
-        target = rule.get('outbound', '')
-        candidate = 'AI' if target.startswith('ai-') else ('CN' if target.startswith('cn-') else 'unknown')
-        if value is True:
-            if candidate not in matches:
-                matches.append(candidate)
-            if not selected and not uncertain:
-                profile, source, outbound = candidate, 'rule-set:'+','.join(tags), target
-                selected = True
-        elif value is None and not selected:
-            uncertain = True
-    if not selected and not uncertain and route.get('final') == 'default':
-        profile, source, outbound = 'default', 'domain-rules:no-match', 'default'
-except (OSError, ValueError, KeyError, TypeError, AttributeError):
-    warnings.append('rule-evidence-unavailable')
+            for key in ('domain', 'domain_suffix', 'domain_keyword'):
+                for value in values(rule.get(key, [])):
+                    value = value.lower()
+                    if key == 'domain':
+                        domain_results.append(domain == value)
+                    elif key == 'domain_suffix':
+                        domain_results.append(domain == value or domain.endswith('.' + value.lstrip('.')))
+                    else:
+                        domain_results.append(value in domain)
+            results = [any_match(domain_results)] if domain_results else []
+            tags = values(rule.get('rule_set', []))
+            if tags:
+                results.append(any_match([rule_set(tag, work) for tag in tags]))
+            result = all_match(results)
+        except (ValueError, TypeError):
+            return None
+    else:
+        return None
+    invert = rule.get('invert', False)
+    if not isinstance(invert, bool):
+        return None
+    return not result if invert and result is not None else result
 
-print('domain='+domain)
-print('profile='+profile)
-print('profile_source='+source)
-print('expected_outbound='+outbound)
-print('actual_outbound=unknown')
-print('evidence_scope=domain-policy-and-local-nft-observation; not a client packet or remote egress test')
-if len(matches) > 1:
-    print('rule_overlap='+','.join(matches))
-    warnings.append('overlapping-domain-rules; configured route order retained')
+def profile_for(outbound):
+    if outbound in ('ai-ipsec', 'ai-xray'):
+        return 'AI'
+    if outbound in ('cn-ipsec', 'cn-xray'):
+        return 'CN'
+    return 'default' if outbound == 'default' else 'unknown'
 
-answers = {}
-dns_ok = True
-for kind, family in [('A', 4), ('AAAA', 6)]:
-    text = run(['dig', '+time=2', '+tries=1', '+short', kind, domain, '@127.0.0.1', '-p', '53'], 3)
-    ips = []
-    for line in (text or '').splitlines():
+def safe_tag(tag):
+    return isinstance(tag, str) and 0 < len(tag) <= 128 and tag.isprintable()
+
+def policy(work):
+    global definitions, transport_policy
+    try:
+        config = read_json(fs('/etc/sing-box/config.json'))
+        route = config['route']
+        entries, rules = route.get('rule_set', []), route['rules']
+        if not isinstance(entries, list) or not isinstance(rules, list) or len(entries) > 256:
+            raise ValueError('invalid route')
+        for entry in entries:
+            tag = entry['tag']
+            if not isinstance(tag, str) or tag in definitions:
+                raise ValueError('ambiguous tag')
+            definitions[tag] = entry
+        selected = None
+        earlier_unknown = False
+        overlap = []
+        for index, rule in enumerate(rules):
+            if not isinstance(rule, dict):
+                raise ValueError('invalid rule')
+            action = rule.get('action', 'route')
+            if action in ('sniff', 'resolve', 'hijack-dns'):
+                continue
+            # Domain-only trace cannot select a transport-specific reject.
+            # Keep that restriction visible alongside the domain route.
+            if action == 'reject' and set(rule) <= {'rule_set', 'network', 'port', 'action'} and 'rule_set' in rule:
+                if match({'rule_set': rule['rule_set']}, work) is not False:
+                    transport_policy = True
+                continue
+            result = match(rule, work, route=True)
+            outbound = rule.get('outbound') if action == 'route' else None
+            if result is True and safe_tag(outbound):
+                candidate = profile_for(outbound)
+                if candidate in ('AI', 'CN') and candidate not in overlap:
+                    overlap.append(candidate)
+                if selected is None and not earlier_unknown:
+                    selected = (candidate, outbound, 'sing-box:route.rules[' + str(index) + ']')
+            elif result is not False and selected is None:
+                # An uncertain direct/default rule cannot change a default final.
+                if not (action == 'route' and outbound == route.get('final') == 'default'):
+                    earlier_unknown = True
+        if selected is None and not earlier_unknown:
+            outbound = route.get('final')
+            if safe_tag(outbound):
+                selected = (profile_for(outbound), outbound, 'sing-box:route.final')
+        return selected or ('unknown', 'unknown', 'sing-box:unavailable-or-unsupported'), overlap
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return ('unknown', 'unknown', 'sing-box:unavailable-or-unsupported'), []
+
+truncated = False
+
+def resolve(kind):
+    global truncated
+    output = run(['dig', '+time=1', '+tries=1', '+short', kind, domain, '@127.0.0.1', '-p', '53'], 2)
+    if output is None:
+        return [], False
+    addresses = []
+    for line in output.splitlines():
+        if time.monotonic() >= DEADLINE:
+            return addresses, False
         try:
             address = ipaddress.ip_address(line.strip())
-            if address.version == family and str(address) not in ips:
-                ips.append(str(address))
         except ValueError:
-            pass
-    if len(ips) > 16:
-        warnings.append('dns-answers-truncated')
-    answers[kind] = ips[:16]
-    dns_ok = dns_ok and text is not None
-    print(kind+'='+(','.join(answers[kind]) or 'none'))
-dns_ok = dns_ok and bool(answers['A'] or (profile == 'default' and answers['AAAA']))
-print('dns_status='+('answered' if dns_ok else 'unavailable'))
+            continue  # dig +short can include CNAMEs.
+        if address.version != (4 if kind == 'A' else 6):
+            continue
+        if address not in addresses:
+            if len(addresses) >= 32:
+                truncated = True
+                continue
+            addresses.append(address)
+    return addresses, True
 
 def nft_set(name):
-    text = run(['nft', '-j', 'list', 'set', 'inet', 'dnscomplex', name], 1.5)
+    output = run(['nft', '-j', 'list', 'set', 'inet', 'dnscomplex', name])
+    if output is None:
+        return None
     try:
-        sets = [entry['set'] for entry in json.loads(text)['nftables'] if 'set' in entry]
-        found = [item for item in sets if item.get('family') == 'inet' and item.get('table') == 'dnscomplex' and item.get('name') == name]
-        if len(found) != 1 or found[0].get('type') != ('ipv6_addr' if name.endswith('6') else 'ipv4_addr'):
+        data = json.loads(output)
+        matches = [row['set'] for row in data['nftables'] if isinstance(row, dict) and 'set' in row
+                   and row['set'].get('name') == name and row['set'].get('table') == 'dnscomplex'
+                   and row['set'].get('family') == 'inet']
+        if len(matches) != 1 or not isinstance(matches[0].get('elem', []), list):
             return None
-        elements = found[0].get('elem', [])
-        return elements if isinstance(elements, list) else None
-    except (ValueError, TypeError, KeyError, AttributeError):
+        return matches[0].get('elem', [])
+    except (ValueError, KeyError, TypeError, AttributeError):
         return None
 
 def contains(elements, address):
     if elements is None:
         return None
-    unknown = False
-    for item in elements:
+    uncertain = False
+    for element in elements:
+        if time.monotonic() >= DEADLINE:
+            return None
         try:
-            if isinstance(item, dict) and 'elem' in item:
-                item = item['elem']['val']
-            if isinstance(item, str):
-                hit = address in ipaddress.ip_network(item, strict=False)
-            elif 'prefix' in item:
-                value = item['prefix']
-                hit = address in ipaddress.ip_network(f"{value['addr']}/{value['len']}", strict=False)
-            elif 'range' in item:
-                hit = ipaddress.ip_address(item['range'][0]) <= address <= ipaddress.ip_address(item['range'][1])
+            if isinstance(element, dict) and 'elem' in element:
+                element = element['elem']['val']
+            if isinstance(element, str):
+                hit = address == ipaddress.ip_address(element)
+            elif isinstance(element, dict) and 'prefix' in element:
+                prefix = element['prefix']
+                hit = address in ipaddress.ip_network(str(prefix['addr']) + '/' + str(prefix['len']))
+            elif isinstance(element, dict) and 'range' in element:
+                lower, upper = [ipaddress.ip_address(value) for value in element['range']]
+                hit = lower.version == address.version == upper.version and int(lower) <= int(address) <= int(upper)
             else:
-                unknown = True; continue
+                uncertain = True
+                continue
             if hit:
                 return True
-        except (ValueError, KeyError, TypeError):
-            unknown = True
-    return None if unknown else False
+        except (ValueError, TypeError, KeyError):
+            uncertain = True
+    return None if uncertain else False
 
-ip_sets = {name: nft_set(name.lower()+'4') for name in ('AI', 'CN')}
-nft_ok = all(value is not None for value in ip_sets.values())
-for text in answers['A']:
-    hits = {name: contains(elements, ipaddress.ip_address(text)) for name, elements in ip_sets.items()}
-    observed = ','.join(name for name, value in hits.items() if value is True) or 'default'
-    if None in hits.values():
-        observed = 'unknown'; nft_ok = False
-    print(f'nftset[{text}]={observed}')
-    if observed not in (profile, 'default', 'unknown'):
-        warnings.append('shared-ip-observation; IP membership does not reassign domain policy')
-
-gate = 'not-applicable'
-if profile in ('AI', 'CN'):
-    families = [4, 6] if outbound.endswith('-xray') else [4]
-    gates = []
-    for family in families:
-        elements = nft_set(profile.lower()+'_ready'+str(family))
-        gates.append(None if elements is None else any(
-            isinstance(item, dict) and item.get('prefix', {}).get('addr') == ('0.0.0.0' if family == 4 else '::')
-            and item['prefix'].get('len') == 0 for item in elements))
-    gate = 'unknown' if None in gates else ('open' if all(gates) else 'closed')
-print('profile_gate='+gate)
-if not dns_ok:
-    warnings.append('DNS query failed or returned no usable address')
-if profile == 'unknown':
-    warnings.append('domain-rule-evidence-incomplete; classification not inferred from IP')
-if profile in ('AI', 'CN') and answers['AAAA']:
-    warnings.append(profile+' domain returned AAAA; expected IPv4-only')
-if gate in ('closed', 'unknown'):
-    warnings.append('profile readiness '+gate+'; run dnscomplex health --json for existing checks and recommended_actions')
-for warning in dict.fromkeys(warnings):
-    print('warning='+warning)
-print('recommended_action=' + ('檢查 dnscomplex health --json 的 detail 與 recommended_action；DNS 問題再檢查 SmartDNS／AdGuard；實際出口須由客戶端流量或出口探測確認。' if warnings or not nft_ok else
-      '域名規則與本機觀測已列出；如應用仍失敗，從原客戶端重現並核對封包及出口，不能以此結果判定遠端可用。'))
-failed = (not dns_ok or not nft_ok or profile == 'unknown' or gate in ('closed', 'unknown')
-          or (profile in ('AI', 'CN') and bool(answers['AAAA'])) or time.monotonic() >= deadline)
-raise SystemExit(1 if failed else 0)
-TRACE_DOMAIN
-}
-
-json_escape() {
-  python3 -c 'import json,sys; print(json.dumps(sys.stdin.read().rstrip("\n")))' 2>/dev/null || printf '"%s"' "$(sed 's/\\/\\\\/g; s/"/\\"/g')"
+with tempfile.TemporaryDirectory(prefix='dnscomplex-trace-') as work:
+    (profile, outbound, source), overlap = policy(work)
+    if sys.argv[2] == '1':
+        print(json.dumps({'domain': domain, 'profile': profile, 'expected_outbound': outbound,
+                          'profile_source': source, 'rule_overlap': overlap,
+                          'conditional_transport_reject': transport_policy, 'scope': 'offline-rule-policy'}))
+        sys.exit(2 if profile == 'unknown' else 0)
+    ipv4, ok4 = resolve('A')
+    ipv6, ok6 = resolve('AAAA')
+    dns_status = 'unavailable' if not (ok4 and ok6) else 'ok' if ipv4 or ipv6 else 'no-address'
+    print('domain=' + domain)
+    print('A=' + (','.join(map(str, ipv4)) or 'none'))
+    print('AAAA=' + (','.join(map(str, ipv6)) or 'none'))
+    failed = profile == 'unknown' or dns_status != 'ok'
+    shared = False
+    for version, addresses in ((4, ipv4), (6, ipv6)):
+        if not addresses:
+            continue
+        ai, cn = nft_set('ai' + str(version)), nft_set('cn' + str(version))
+        for address in addresses:
+            hits = [contains(ai, address), contains(cn, address)]
+            if None in hits:
+                label = 'unknown'
+                failed = True
+            else:
+                label = ','.join(name for name, hit in zip(('AI', 'CN'), hits) if hit) or 'default'
+                shared = shared or label == 'AI,CN'
+            print('nftset[' + str(address) + ']=' + label)
+    gate = 'not-applicable' if profile == 'default' else 'unknown'
+    if profile in ('AI', 'CN'):
+        states = []
+        for version, addresses in ((4, ipv4), (6, ipv6)):
+            if addresses:
+                elements = nft_set(profile.lower() + '_ready' + str(version))
+                states.extend(contains(elements, address) for address in addresses)
+        gate = 'unknown' if not states or None in states else 'closed' if False in states else 'open'
+        failed = failed or gate != 'open'
+    print('profile=' + profile)
+    print('profile_source=' + source)
+    print('expected_outbound=' + outbound)
+    print('actual_outbound=unknown')
+    print('actual_outbound_source=not-probed')
+    print('dns_status=' + dns_status)
+    print('profile_gate=' + gate)
+    print('trace_scope=domain-policy')
+    print('nftset_source=nft:list-set:observed-ip-membership')
+    if len(overlap) > 1:
+        print('rule_overlap=' + ','.join(overlap))
+    if shared:
+        print('warning=shared-ip; nft membership does not identify a domain or actual outbound')
+    if transport_policy:
+        print('warning=conditional transport reject; domain-only trace does not identify network or port')
+    if profile in ('AI', 'CN') and ipv6:
+        print('warning=' + profile + ' domain returned AAAA; AI/CN should remain IPv4-only')
+        failed = True
+    if truncated:
+        print('evidence_truncated=true')
+        failed = True
+    if time.monotonic() >= DEADLINE:
+        print('diagnostic_status=deadline-exceeded')
+        failed = True
+    if failed:
+        print('recommended_action=check the reported DNS, sing-box rule artifact and nft gate with appropriate read permissions; verify egress separately with probe-egress')
+    else:
+        print('recommended_action=verify actual egress separately with probe-egress; policy and nft evidence do not prove connectivity')
+    sys.exit(1 if failed else 0)
+PY
 }
 
 service_ok() {
@@ -13705,7 +15080,7 @@ def nft_count(set_name):
 def file_age(path):
     try:
         return max(0, int(time.time() - os.stat(path).st_mtime))
-    except FileNotFoundError:
+    except OSError:
         return None
 
 def int_file(path, default=0):
@@ -14743,8 +16118,12 @@ repair_policy_routes_if_needed() {
       profile_dataplane_clear_evidence "$profile"
       if systemctl is-active --quiet xray-dnscomplex; then
         profile_egress_gate_is_open "$profile" || profile_egress_gate_open "$profile" || failed=1
+      elif profile_egress_gate_clear "$profile" && [[ "${DNSCOMPLEX_SERVICE_MODE:-0}" == 1 ]] &&
+           profile_egress_gate_verify_closed "$profile"; then
+        # The Xray start hook opens this gate after its listener is ready.
+        log "$profile Xray gate remains closed while the sidecar starts"
+        local_probe_failed=1
       else
-        profile_egress_gate_clear "$profile"
         failed=1
       fi
       continue
@@ -15033,7 +16412,7 @@ watchdog_locked_cmd() {
 
 watchdog_cmd() {
   need_root
-  local watchdog_lock old_umask rc
+  local watchdog_lock old_umask rc=0
   mkdir -p "$RUN_DIR"
   command -v flock >/dev/null 2>&1 || die "flock is required for the SmartDNS watchdog"
   watchdog_lock="$RUN_DIR/smartdns-watchdog.lock"
@@ -15051,7 +16430,16 @@ watchdog_cmd() {
     exec 9>&-
     return 0
   fi
-  require_resolved_operations
+  operation_gate_cmd --defer-queued || rc=$?
+  case "$rc" in
+    0) ;;
+    6)
+      log "a dnscomplex operation is queued; skipping watchdog"
+      exec 9>&-
+      return 0
+      ;;
+    *) die "unresolved operation blocks this mutation" ;;
+  esac
   if watchdog_locked_cmd; then
     rc=0
   else
@@ -15127,6 +16515,29 @@ set_update_time_cmd() {
 set_web_password_cmd() {
   need_root
   [[ $# -eq 1 ]] || die "usage: dnscomplex set-web-password PASSWORD"
+  local identity_db identity_helper rc
+  identity_db=$(fs_path /var/lib/dnscomplex-web/identity/identity.sqlite3)
+  identity_helper=$(fs_path /usr/local/lib/dnscomplex-web/web_identity.py)
+  if [[ -e "$identity_db" ]]; then
+    if python3 - "$identity_helper" "$identity_db" <<'WEB_IDENTITY_STATE'
+import importlib.util, sys
+
+try:
+    spec = importlib.util.spec_from_file_location('local_identity', sys.argv[1])
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    ready = module.IdentityStore(sys.argv[2]).has_users()
+except Exception:
+    raise SystemExit(2)
+raise SystemExit(0 if ready else 1)
+WEB_IDENTITY_STATE
+    then
+      die "named accounts are enabled; use web_identity.py --db /var/lib/dnscomplex-web/identity/identity.sqlite3 --username NAME --reset-password at the console"
+    else
+      rc=$?
+      [[ "$rc" -eq 1 ]] || die "cannot verify the Web identity state"
+    fi
+  fi
   local pass=$1
   if [[ "$pass" == "-" ]]; then
     read -r -s -p "Web password: " pass
@@ -15245,15 +16656,23 @@ profile_outbound_tag() {
   esac
 }
 
-xray_test_config_file() {
-  local file=$1
+xray_test_config_file() (
+  local file=$1 work
   if command -v xray >/dev/null 2>&1; then
+    # Xray still checks the filename extension when -format=json is supplied.
+    if [[ "$file" != *.json ]]; then
+      work=$(mktemp -d) || return $?
+      # shellcheck disable=SC2064 # Capture the private path before locals unwind.
+      trap "rm -rf -- $(printf '%q' "$work")" EXIT
+      install -m 0600 -- "$file" "$work/config.json" || return $?
+      file="$work/config.json"
+    fi
     xray run -test -format=json -config "$file"
   else
     python3 -m json.tool "$file" >/dev/null || return $?
     warn "xray binary is not installed; only JSON syntax was validated"
   fi
-}
+)
 
 render_xray_config_cmd() {
   need_root || return $?
@@ -15262,7 +16681,7 @@ render_xray_config_cmd() {
   target=$(fs_path /usr/local/etc/xray/config.json) || return $?
   [[ -x "$renderer" ]] || die "Xray renderer is missing"
   tmp=$(mktemp) || return $?
-  "$renderer" --config "$CONFIG" --output "$tmp" || rc=$?
+  "$renderer" --config "$CONFIG" --secret-store "$(fs_path /etc/dnscomplex/secrets)" --output "$tmp" || rc=$?
   if ((rc == 0)); then xray_test_config_file "$tmp" || rc=$?; fi
   if ((rc == 0)); then install -m 0600 "$tmp" "$target" || rc=$?; fi
   rm -f -- "$tmp"
@@ -15434,18 +16853,24 @@ write_singbox_egress_cmd() {
   need_root || return $?
   lan_alias_close_cmd || return $?
   command -v jq >/dev/null 2>&1 || die "jq is required"
-  local ai_out cn_out tmp config rc=0
+  local ai_out cn_out tmp config rc=0 sync_socks=${1:-}
   config=$(fs_path /etc/sing-box/config.json) || return $?
   [[ -f "$config" ]] || die "sing-box config is missing"
   ai_out=$(profile_outbound_tag ai) || return $?
   cn_out=$(profile_outbound_tag cn) || return $?
   tmp=$(mktemp) || return $?
-  jq --arg ai "$ai_out" --arg cn "$cn_out" '
+  jq --arg ai "$ai_out" --arg cn "$cn_out" --arg sync_socks "$sync_socks" \
+    --arg listen "${SINGBOX_SOCKS_LISTEN:-}" --arg port "${SINGBOX_SOCKS_PORT:-}" '
     (.route.rules[]? | select(.action == "route" and (.rule_set? | type == "string") and ((.rule_set | startswith("geosite-ai-")) or .rule_set == "geosite-ai-support")).outbound) = $ai |
-    (.route.rules[]? | select(.action == "route" and .rule_set? == "geosite-cn-video").outbound) = $cn
+    (.route.rules[]? | select(.action == "route" and .rule_set? == "geosite-cn-video").outbound) = $cn |
+    if $sync_socks == "--sync-socks" then
+      if ([.inbounds[]? | select(.tag == "socks-in")] | length) == 1 then
+        (.inbounds[] | select(.tag == "socks-in")) |= (.listen = $listen | .listen_port = ($port | tonumber))
+      else error("expected one sing-box SOCKS inbound") end
+    else . end
   ' "$config" >"$tmp" || rc=$?
   if ((rc == 0)); then sing-box check -c "$tmp" || rc=$?; fi
-  if ((rc == 0)); then install -m 0644 "$tmp" "$config" || rc=$?; fi
+  if ((rc == 0)); then atomic_publish_file_cmd "$tmp" "$config" 0644 || rc=$?; fi
   rm -f -- "$tmp"
   return "$rc"
 }
@@ -15794,7 +17219,9 @@ flush ruleset
 include "/etc/nftables.d/*.nft"
 EOF
   nft -c -f "$(fs_path /etc/nftables.conf)" || return $?
-  systemctl restart nftables || return $?
+  if [[ "${1:-}" != --defer-restart ]]; then
+    systemctl restart nftables || return $?
+  fi
 }
 
 apply_egress_stack_cmd() {
@@ -15894,15 +17321,15 @@ EGRESS_PAYLOAD
   json=$(cat "$stage/outbound_json") || return $?
   renderer=$(fs_path /usr/local/lib/dnscomplex-xray/render.py) || return $?
   if [[ -n "$uri" ]]; then
-    "$renderer" --config "$CONFIG" --profile "$profile" --uri-file "$stage/uri" --output "$stage/rendered.json" >/dev/null 2>&1 || rc=$?
+    "$renderer" --config "$CONFIG" --secret-store "$(fs_path /etc/dnscomplex/secrets)" --profile "$profile" --uri-file "$stage/uri" --output "$stage/rendered.json" >/dev/null 2>&1 || rc=$?
   elif [[ -n "$json" ]]; then
-    "$renderer" --config "$CONFIG" --profile "$profile" --json-file "$stage/outbound_json" --output "$stage/rendered.json" >/dev/null 2>&1 || rc=$?
+    "$renderer" --config "$CONFIG" --secret-store "$(fs_path /etc/dnscomplex/secrets)" --profile "$profile" --json-file "$stage/outbound_json" --output "$stage/rendered.json" >/dev/null 2>&1 || rc=$?
   elif [[ "$mode" == xray ]]; then
     case "$profile" in
       ai) [[ -n "$AI_XRAY_URI" || -n "$AI_XRAY_OUTBOUND_JSON" ]] || return 2 ;;
       cn) [[ -n "$CN_XRAY_URI" || -n "$CN_XRAY_OUTBOUND_JSON" ]] || return 2 ;;
     esac
-    "$renderer" --config "$CONFIG" --profile "$profile" --output "$stage/rendered.json" >/dev/null 2>&1 || rc=$?
+    "$renderer" --config "$CONFIG" --secret-store "$(fs_path /etc/dnscomplex/secrets)" --profile "$profile" --output "$stage/rendered.json" >/dev/null 2>&1 || rc=$?
   fi
   if [[ -n "$uri" || -n "$json" || "$mode" == xray ]]; then
     [[ -f "$stage/rendered.json" ]] || return 1
@@ -15949,9 +17376,9 @@ set_xray_uri_cmd() {
     local uri_file
     uri_file="$(fs_path /var/lib/dnscomplex-operations)/$DNSCOMPLEX_OPERATION_ID/xray-uri"
     (umask 077; printf '%s' "$uri" >"$uri_file") || return $?
-    "$renderer" --config "$CONFIG" --profile "$profile" --uri-file "$uri_file" --output "$tmp" || rc=$?
+    "$renderer" --config "$CONFIG" --secret-store "$(fs_path /etc/dnscomplex/secrets)" --profile "$profile" --uri-file "$uri_file" --output "$tmp" || rc=$?
   else
-    "$renderer" --config "$CONFIG" --profile "$profile" --uri "$uri" --output "$tmp" || rc=$?
+    "$renderer" --config "$CONFIG" --secret-store "$(fs_path /etc/dnscomplex/secrets)" --profile "$profile" --uri "$uri" --output "$tmp" || rc=$?
   fi
   if ((rc == 0)); then xray_test_config_file "$tmp" || rc=$?; fi
   rm -f -- "$tmp"
@@ -15975,9 +17402,9 @@ set_xray_json_cmd() {
   tmp=$(mktemp) || return $?
   renderer=$(fs_path /usr/local/lib/dnscomplex-xray/render.py) || return $?
   if [[ "${DNSCOMPLEX_OPERATION_ID:-}" =~ ^[a-f0-9]{32}$ ]]; then
-    "$renderer" --config "$CONFIG" --profile "$profile" --json-file "$file" --output "$tmp" || rc=$?
+    "$renderer" --config "$CONFIG" --secret-store "$(fs_path /etc/dnscomplex/secrets)" --profile "$profile" --json-file "$file" --output "$tmp" || rc=$?
   else
-    "$renderer" --config "$CONFIG" --profile "$profile" --json "$json" --output "$tmp" || rc=$?
+    "$renderer" --config "$CONFIG" --secret-store "$(fs_path /etc/dnscomplex/secrets)" --profile "$profile" --json "$json" --output "$tmp" || rc=$?
   fi
   if ((rc == 0)); then xray_test_config_file "$tmp" || rc=$?; fi
   rm -f -- "$tmp"
@@ -15999,7 +17426,7 @@ test_xray_cmd() (
   chmod 0600 "$tmp" || return $?
   # shellcheck disable=SC2064 # Capture private path before locals unwind.
   trap "rm -f -- $(printf '%q' "$tmp")" EXIT
-  "$renderer" --config "$CONFIG" --output "$tmp" || return $?
+  "$renderer" --config "$CONFIG" --secret-store "$(fs_path /etc/dnscomplex/secrets)" --output "$tmp" || return $?
   xray_test_config_file "$tmp" || return $?
   if ! systemctl is-active --quiet xray-dnscomplex 2>/dev/null; then
     warn "xray-dnscomplex.service is not active; connectivity was not verified"
@@ -16276,7 +17703,9 @@ normalize_config_candidate_cmd() {
 validate_normalized_config_cmd() {
   local file=$1
   (
-    # Only parser-generated assignments inside a private directory reach here.
+    # The normalized candidate is temporary; its references belong to the
+    # current configuration's existing private store.
+    DNSCOMPLEX_SECRET_STORE=${DNSCOMPLEX_SECRET_STORE:-${FS_ROOT%/}/etc/dnscomplex/secrets}
     CONFIG="$file"
     load_config >/dev/null 2>&1 || exit 1
     validate_loaded_config
@@ -16309,12 +17738,89 @@ validate_config_file_cmd() {
   return "$rc"
 }
 
+apply_smartdns_upstreams_candidate_cmd() (
+  local candidate=$1 renderer target stage changed="" current_cache next_cache=""
+  local managed_cache=0
+  local -a groups=()
+  load_config || return $?
+  local old_default=$DEFAULT_DNS_UPSTREAMS old_ai=$AI_DNS_UPSTREAMS old_cn=$CN_DNS_UPSTREAMS
+  unset DEFAULT_DNS_UPSTREAMS AI_DNS_UPSTREAMS CN_DNS_UPSTREAMS
+  CONFIG=$candidate
+  load_config || return $?
+  [[ "$DEFAULT_DNS_UPSTREAMS" == "$old_default" ]] || groups+=(default)
+  [[ "$AI_DNS_UPSTREAMS" == "$old_ai" ]] || groups+=(ai)
+  [[ "$CN_DNS_UPSTREAMS" == "$old_cn" ]] || groups+=(cn)
+  target=$(fs_path /etc/smartdns/smartdns.conf) || return $?
+  if [[ ! -f "$target" || -L "$target" ]]; then
+    (("${#groups[@]}" == 0)) && return 0
+    return 1
+  fi
+  current_cache=$(awk '$1 == "cache-file" { print $2 }' "$target") || return $?
+  if [[ "$current_cache" == /var/lib/smartdns/dnscomplex.cache ||
+        "$current_cache" =~ ^/var/lib/smartdns/dnscomplex\.cache-[a-f0-9]{64}$ ]]; then
+    managed_cache=1
+  fi
+  (("${#groups[@]}" > 0 || managed_cache)) || return 0
+  renderer=$(fs_path /usr/local/lib/dnscomplex-config/smartdns-upstreams.sh) || return $?
+  # shellcheck source=/dev/null
+  source "$renderer" || return $?
+  if ((managed_cache)); then next_cache=$(smartdns_upstream_cache_path) || return $?; fi
+  if (("${#groups[@]}" > 0)); then
+    changed=$(printf ' %s ' "${groups[@]}")
+  elif [[ "$next_cache" == "$current_cache" ]]; then
+    return 0
+  fi
+
+  stage=$(mktemp -d) || return $?
+  # shellcheck disable=SC2064 # Capture private path before locals unwind.
+  trap "rm -rf -- $(printf '%q' "$stage")" EXIT
+  awk -v changed="$changed" -v before="$current_cache" -v after="$next_cache" '
+    after != "" && $1 == "cache-file" && $2 == before {
+      print "cache-file " after
+      next
+    }
+    $1 ~ /^server(-tcp|-tls|-https|-quic|-h3)?$/ {
+      group = "default"
+      for (i = 2; i < NF; i++)
+        if ($i == "-group") { group = $(i + 1); break }
+      if (index(changed, " " group " ")) next
+    }
+    { print }
+  ' "$target" >"$stage/smartdns.conf" || return $?
+  if (("${#groups[@]}" > 0)); then
+    smartdns_upstream_lines "${groups[@]}" >>"$stage/smartdns.conf" || return $?
+  fi
+  validate_smartdns_config_cmd "$stage/smartdns.conf" || return $?
+  atomic_publish_file_cmd "$stage/smartdns.conf" "$target" 0644
+)
+
+prune_smartdns_upstream_caches_cmd() {
+  local config cache_path cache_dir path
+  config=$(fs_path /etc/smartdns/smartdns.conf) || return $?
+  [[ -f "$config" && ! -L "$config" ]] || return 0
+  cache_path=$(awk '$1 == "cache-file" { print $2 }' "$config") || return $?
+  [[ "$cache_path" =~ ^/var/lib/smartdns/dnscomplex\.cache-[a-f0-9]{64}$ ]] || return 0
+  cache_dir=$(fs_path /var/lib/smartdns) || return $?
+  for path in "$cache_dir"/dnscomplex.cache-*; do
+    [[ -f "$path" && ! -L "$path" && "${path##*/}" =~ ^dnscomplex\.cache-[a-f0-9]{64}$ ]] || continue
+    [[ "${path##*/}" != "${cache_path##*/}" ]] || continue
+    rm -f -- "$path" || return $?
+  done
+}
+
 apply_config_candidate_cmd() {
   local source_file=$1 config_dir staged="" rc=0
+  apply_smartdns_upstreams_candidate_cmd "$source_file" || return $?
   config_dir=$(dirname "$CONFIG")
   mkdir -p "$config_dir" || return 1
   staged=$(mktemp "$config_dir/.config.env.apply.XXXXXX") || return 1
   install -m 0600 "$source_file" "$staged" || {
+    rc=$?
+    rm -f -- "$staged"
+    return "$rc"
+  }
+  secret_store_cmd migrate --config "$staged" --previous "$CONFIG" \
+    --store "${DNSCOMPLEX_SECRET_STORE:-${FS_ROOT%/}/etc/dnscomplex/secrets}" || {
     rc=$?
     rm -f -- "$staged"
     return "$rc"
@@ -16328,6 +17834,7 @@ apply_config_candidate_cmd() {
   "$0" fix --strict
   rc=$?
   [[ "$rc" == "0" ]] || return "$rc"
+  prune_smartdns_upstream_caches_cmd || warn "could not remove an unused SmartDNS cache"
   log "configuration applied and repaired"
 }
 
@@ -16376,17 +17883,12 @@ redact_stream() {
 }
 
 render_config_cmd() {
-  local redacted=0
-  if [[ "${1:-}" == "--redacted" ]]; then
-    redacted=1
-    shift
-  fi
-  [[ $# -eq 0 ]] || die "usage: dnscomplex render-config [--redacted]"
-  if [[ "$redacted" == "1" ]]; then
-    cat "$CONFIG" | redact_stream
-  else
-    cat "$CONFIG"
-  fi
+  [[ $# -le 1 ]] || die "usage: dnscomplex render-config [--redacted|--raw]"
+  case "${1:-}" in
+    ''|--redacted) redact_stream <"$CONFIG" ;;
+    --raw) need_root || return $?; cat -- "$CONFIG" ;;
+    *) die "usage: dnscomplex render-config [--redacted|--raw]" ;;
+  esac
 }
 
 wizard_cmd() {
@@ -16420,6 +17922,7 @@ EOF
 
 support_bundle_cmd() (
   need_root
+  umask 077
   local output="" include_logs=standard tmp rel
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -16574,25 +18077,39 @@ install_xray_release() {
 }
 
 backup_release_binaries() {
-  local dir=$1
-  mkdir -p "$dir"
-  for bin in sing-box smartdns xray; do
-    if command -v "$bin" >/dev/null 2>&1; then
-      cp -a "$(command -v "$bin")" "$dir/$bin"
-    fi
+  local dir=$1 bin executable target
+  mkdir -p -- "$dir" || return 1
+  for bin in sing-box smartdns xray AdGuardHome; do
+    case "$bin" in
+      AdGuardHome)
+        executable=$(fs_path /opt/AdGuardHome/AdGuardHome)
+        [[ -x "$executable" ]] || continue
+        ;;
+      *)
+        # Watchdog defines command wrappers such as sing-box as shell functions.
+        executable=$(type -P "$bin") || continue
+        ;;
+    esac
+    target=$(readlink -f -- "$executable") || return 1
+    [[ "$target" == /* && -f "$target" && -x "$target" ]] || return 1
+    cp -p -- "$target" "$dir/$bin" || return 1
+    printf '%s\0' "$target" >"$dir/$bin.path" || return 1
   done
-  if [[ -x /opt/AdGuardHome/AdGuardHome ]]; then
-    cp -a /opt/AdGuardHome/AdGuardHome "$dir/AdGuardHome"
-  fi
 }
 
 restore_release_binaries() {
-  local dir=$1
+  local dir=$1 bin target rc=0
   [[ -d "$dir" ]] || return 0
-  [[ -f "$dir/sing-box" && -n "$(command -v sing-box 2>/dev/null || true)" ]] && install -m 0755 "$dir/sing-box" "$(command -v sing-box)"
-  [[ -f "$dir/smartdns" && -n "$(command -v smartdns 2>/dev/null || true)" ]] && install -m 0755 "$dir/smartdns" "$(command -v smartdns)"
-  [[ -f "$dir/xray" && -n "$(command -v xray 2>/dev/null || true)" ]] && install -m 0755 "$dir/xray" "$(command -v xray)"
-  [[ -f "$dir/AdGuardHome" ]] && install -m 0755 "$dir/AdGuardHome" /opt/AdGuardHome/AdGuardHome
+  for bin in sing-box smartdns xray AdGuardHome; do
+    [[ -e "$dir/$bin" || -e "$dir/$bin.path" ]] || continue
+    if ! IFS= read -r -d '' target <"$dir/$bin.path" ||
+       [[ "$target" != /* || ! -f "$dir/$bin" ]] ||
+       ! install -m 0755 -- "$dir/$bin" "$target"; then
+      warn "could not restore the saved $bin executable"
+      rc=1
+    fi
+  done
+  return "$rc"
 }
 
 rollback_component_update() {
@@ -16744,6 +18261,12 @@ etc/systemd/system/dnscomplex-metrics.service
 etc/systemd/system/dnscomplex-metrics-sample.service
 etc/systemd/system/dnscomplex-metrics-sample.timer
 etc/systemd/system/dnscomplex-web.service
+etc/systemd/system/dnscomplex-web-https.service
+usr/local/libexec/dnscomplex-web-caddy
+etc/systemd/system/dnscomplex-prometheus.service
+etc/systemd/system/dnscomplex-alertmanager.service
+usr/local/libexec/dnscomplex-prometheus
+usr/local/libexec/dnscomplex-alertmanager
 usr/local/libexec/dnscomplex-operation
 usr/local/libexec/dnscomplex-restore-recover
 etc/systemd/system/dnscomplex-operation@.service
@@ -16751,6 +18274,8 @@ etc/systemd/system/dnscomplex-operation-recovery@.service
 etc/systemd/system/dnscomplex-operation-guard@.service
 etc/systemd/system/dnscomplex-operation-guard@.timer
 etc/prometheus/dnscomplex.rules.yml
+etc/prometheus/dnscomplex.prometheus.yml
+etc/prometheus/dnscomplex.alertmanager.yml
 usr/bin/sing-box
 usr/sbin/smartdns
 usr/local/bin/xray
@@ -16772,8 +18297,19 @@ EOF
 
 optional_backup_paths() {
   cat <<'EOF'
+etc/systemd/system/dnscomplex-web-https.service
+usr/local/libexec/dnscomplex-web-caddy
+etc/systemd/system/dnscomplex-prometheus.service
+etc/systemd/system/dnscomplex-alertmanager.service
+usr/local/libexec/dnscomplex-prometheus
+usr/local/libexec/dnscomplex-alertmanager
+etc/prometheus/dnscomplex.prometheus.yml
+etc/prometheus/dnscomplex.alertmanager.yml
 usr/local/lib/dnscomplex-routeros/dns-relay.py
+usr/local/lib/dnscomplex/binding-restore.py
 usr/local/libexec/dnscomplex-singbox-start-proof
+etc/systemd/system/dnscomplex-binding-restore.service
+etc/systemd/system/dnscomplex-binding-restore.timer
 usr/local/libexec/dnscomplex-operation
 usr/local/libexec/dnscomplex-restore-recover
 etc/systemd/system/dnscomplex-operation@.service
@@ -16823,7 +18359,10 @@ dnscomplex-cn-overrides.timer
 dnscomplex-nftset-refresh.timer
 dnscomplex-metrics.service
 dnscomplex-metrics-sample.timer
+dnscomplex-alertmanager.service
+dnscomplex-prometheus.service
 dnscomplex-web.service
+dnscomplex-web-https.service
 sshd-unix-local.socket
 sshd-vsock.socket
 sshd-unix-export.socket
@@ -16855,7 +18394,10 @@ dnscomplex-cn-overrides.timer
 dnscomplex-nftset-refresh.timer
 dnscomplex-metrics.service
 dnscomplex-metrics-sample.timer
+dnscomplex-alertmanager.service
+dnscomplex-prometheus.service
 dnscomplex-web.service
+dnscomplex-web-https.service
 sshd-unix-local.socket
 sshd-vsock.socket
 sshd-unix-export.socket
@@ -17093,22 +18635,26 @@ restore_service_state() {
       active|activating|reloading)
         case "$unit" in
           nftables.service)
-            if ((${dns_handoff_active:-0})); then
+            if [[ -n "${DNSCOMPLEX_RESTORE_HANDOFF_RULES:-}" ]]; then
+              (
+                flock -x 9 || exit 1
+                handoff_dir=${DNSCOMPLEX_RESTORE_HANDOFF_RULES%/*}
+                systemctl is-active --quiet "${handoff_dir##*/}-standby.service" || exit 1
+                cat -- /etc/nftables.conf "$DNSCOMPLEX_RESTORE_HANDOFF_RULES" | nft -f -
+              ) 9>/run/lock/dnscomplex-dns-handoff.lock || failed=1
+            elif ((${dns_handoff_active:-0})); then
               reload_installer_firewall || failed=1
             else
               systemctl restart "$unit" || failed=1
             fi
             ;;
-          # Quiescing stopped these units. Dependencies may already be
-          # starting them again, so join that work instead of interrupting it.
           dnscomplex-ipsec-ready.service|dnscomplex-routing.service)
             if [[ "$active" == activating ]]; then
-              # An in-progress startup does not prove that the archived
-              # egress was ready. Requeue it with the normal readiness gates.
               systemctl --no-block start "$unit" || failed=1
               warn "$unit was still starting in the backup; readiness remains pending"
+            elif [[ "$unit" == dnscomplex-routing.service ]]; then
+              systemctl start "$unit" || failed=1
             else
-              # An older manager can race the strongSwan start action.
               systemctl start "$unit" || systemctl start "$unit" || failed=1
             fi
             ;;
@@ -17141,6 +18687,7 @@ dnscomplex-nftset-refresh.service
 dnscomplex-metrics-sample.timer
 dnscomplex-metrics-sample.service
 dnscomplex-metrics.service
+dnscomplex-web-https.service
 dnscomplex-web.service
 smartdns.service
 AdGuardHome.service
@@ -17507,8 +19054,11 @@ legacy_reconcile_cmd() {
   migrate_config_cmd
   apply_runtime_network_settings
   render_xray_config_cmd
-  write_singbox_egress_cmd
-  write_nftables_runtime_cmd
+  write_singbox_egress_cmd --sync-socks
+  # routing.service is PartOf=nftables.service. Keep it stopped until the
+  # network and IPsec units have reloaded, so repair joins one routing start.
+  systemctl stop dnscomplex-routing.service || return $?
+  write_nftables_runtime_cmd --defer-restart
   render_adguard_runtime
   write_update_timer_cmd
   systemctl daemon-reload
@@ -17529,15 +19079,16 @@ legacy_reconcile_cmd() {
   systemctl enable --now dnscomplex-metrics dnscomplex-metrics-sample.timer || repair_monitoring_warning_cmd
   systemctl restart dnscomplex-metrics || repair_monitoring_warning_cmd
   "${BASH_SOURCE[0]}" ipsec-ready
-  "${BASH_SOURCE[0]}" routes up
   systemctl reset-failed \
     dnscomplex-network-ready \
     dnscomplex-ipsec-ready \
     dnscomplex-routing
   systemctl restart \
     dnscomplex-network-ready \
-    dnscomplex-ipsec-ready \
-    dnscomplex-routing
+    dnscomplex-ipsec-ready
+  # Readiness may already have queued routing, so join that start.
+  systemctl start dnscomplex-routing.service || return $?
+  socks_runtime_ready_cmd "$SINGBOX_SOCKS_LISTEN" "$SINGBOX_SOCKS_PORT" || return $?
   restart_dns_stack
   test_cmd
 }
@@ -18370,12 +19921,16 @@ operation_cli_bridge_cmd() {
   printf '%s\0' "${args[@]}" | python3 "$helper" cli "$command"
 }
 
-require_resolved_operations() {
+operation_gate_cmd() {
   local operation_helper
   operation_helper=$(fs_path /usr/local/libexec/dnscomplex-operation)
   if [[ -f "$operation_helper" ]]; then
-    python3 "$operation_helper" gate || die "unresolved operation blocks this mutation"
+    python3 "$operation_helper" gate "$@"
   fi
+}
+
+require_resolved_operations() {
+  operation_gate_cmd
 }
 
 main() {
@@ -18405,8 +19960,9 @@ main() {
        [[ "$cmd" != "watchdog" && "$cmd" != "health" ]]; then
     acquire_maintenance_lock
   fi
-  if [[ "$cmd" != watchdog ]] && persistent_mutator_command "$@" && ! internal_service_command "$@"; then
-    require_resolved_operations
+  if persistent_mutator_command "$@" && ! internal_service_command "$@" &&
+     [[ "$cmd" != "watchdog" && "$cmd" != "health" ]]; then
+    operation_gate_cmd || die "unresolved operation blocks this mutation"
   fi
   load_config
   shift || true
@@ -20038,12 +21594,15 @@ render_metrics_exporter() {
   write_file /usr/local/lib/dnscomplex-metrics/exporter.py <<'PY'
 #!/usr/bin/env python3
 import fcntl
+import ipaddress
 import json
 import os
 import re
 import selectors
+import signal
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -20054,11 +21613,17 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 CONFIG = "/etc/dnscomplex/config.env"
 DB = "/var/lib/dnscomplex/metrics.sqlite3"
 DNSCOMPLEX = os.environ.get("DNSCOMPLEX_MANAGER", "/usr/local/sbin/dnscomplex")
-SNAPSHOT = os.environ.get("DNSCOMPLEX_METRICS_SNAPSHOT", "/run/dnscomplex/metrics-snapshot.json")
-SAMPLE_LOCK = os.environ.get("DNSCOMPLEX_METRICS_SAMPLE_LOCK", "/run/dnscomplex/metrics-sample.lock")
+SNAPSHOT = os.environ.get("DNSCOMPLEX_METRICS_SNAPSHOT", "/run/dnscomplex/metrics.json")
+READY_SNAPSHOT = "/run/dnscomplex/ready.json"
+SAMPLE_LOCK = os.environ.get("DNSCOMPLEX_METRICS_SAMPLE_LOCK", "/run/dnscomplex/metrics.lock")
 MAINTENANCE_LOCK = "/run/lock/dnscomplex-maintenance.lock"
+MAX_OUTPUT = 8 * 1024 * 1024
+MAX_SNAPSHOT = 256 * 1024
+METRIC_AGE = 105
+READINESS_AGE = 25
 COLLECTION_DEADLINE = 0.0
 COLLECTION_COMPLETE = True
+HEALTH_STATES = {"healthy", "degraded", "unhealthy", "unknown"}
 
 SERVICES = ["sing-box.service", "smartdns.service", "AdGuardHome.service", "nftables.service", "dnscomplex-web.service"]
 
@@ -20081,41 +21646,47 @@ def run(args, timeout=5):
     if COLLECTION_DEADLINE:
         deadline = min(deadline, COLLECTION_DEADLINE)
     output = bytearray()
-    process = None
+    proc = None
+    code = 1
     try:
-        if time.monotonic() >= deadline:
-            raise TimeoutError('collection deadline')
-        process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
-        with selectors.DefaultSelector() as selector:
-            os.set_blocking(process.stdout.fileno(), False)
-            selector.register(process.stdout, selectors.EVENT_READ)
+        proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                stdin=subprocess.DEVNULL, start_new_session=True)
+        if proc.stdout is None:
+            raise OSError("subprocess stdout pipe unavailable")
+        os.set_blocking(proc.stdout.fileno(), False)
+        with proc.stdout, selectors.DefaultSelector() as selector:
+            selector.register(proc.stdout, selectors.EVENT_READ)
             while True:
                 remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError('command deadline')
-                if not selector.select(remaining):
-                    raise TimeoutError('command deadline')
-                block = os.read(process.stdout.fileno(), min(65536, 8 * 1024 * 1024 + 1 - len(output)))
-                if not block:
+                if remaining <= 0 or not selector.select(remaining):
+                    raise subprocess.TimeoutExpired(args, timeout)
+                chunk = os.read(proc.stdout.fileno(), min(65536, MAX_OUTPUT - len(output) + 1))
+                if not chunk:
+                    code = proc.wait(timeout=max(0.001, deadline - time.monotonic()))
                     break
-                output.extend(block)
-                if len(output) > 8 * 1024 * 1024:
-                    raise ValueError('command output limit')
-            result = process.wait(timeout=max(.001, deadline - time.monotonic()))
-        return subprocess.CompletedProcess(args, result, output.decode('utf-8', errors='replace'))
-    except Exception:
+                if len(output) + len(chunk) > MAX_OUTPUT:
+                    raise ValueError("subprocess output exceeds its size limit")
+                output.extend(chunk)
+    except (OSError, subprocess.SubprocessError, ValueError):
         COLLECTION_COMPLETE = False
-        # Discard partial output instead of presenting a truncated count as exact.
-        return subprocess.CompletedProcess(args, 1, "")
+        code = 1
+        output.clear()
     finally:
-        if process is not None:
-            # Descendants may still own stdout after the direct child exits.
-            import signal
-            try: os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError: pass
-            if process.poll() is None:
-                process.wait(timeout=2)
-            process.stdout.close()
+        if proc is not None:
+            # Kill the whole session even after the parent exits: descendants may
+            # still hold stdout open and otherwise escape the collection deadline.
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            if proc.poll() is None:
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    COLLECTION_COMPLETE = False
+            if proc.stdout is not None and not proc.stdout.closed:
+                proc.stdout.close()
+    return subprocess.CompletedProcess(args, code, output.decode("utf-8", errors="replace"))
 
 def service_up(name):
     return 1 if run(["systemctl", "is-active", "--quiet", name], 3).returncode == 0 else 0
@@ -20142,20 +21713,16 @@ def dns_sample(domains=None):
     successes = 0
     for domain in domains:
         proc = run(["dig", "+time=2", "+tries=1", "+stats", "A", domain, "@127.0.0.1", "-p", "53"], 5)
-        ok = proc.returncode == 0 and bool(proc.stdout.strip())
-        if ok:
-            successes += 1
-        latency = 0.0
-        for line in proc.stdout.splitlines():
-            if "Query time:" in line:
-                try:
-                    latency = float(line.split()[3])
-                except Exception:
-                    latency = 0.0
-        latencies.append(latency)
-    latencies = sorted(latencies)
-    p50 = latencies[len(latencies) // 2] if latencies else 0.0
-    p95 = latencies[min(len(latencies) - 1, int((len(latencies) - 1) * 0.95))] if latencies else 0.0
+        if (proc.returncode or not re.search(r'(?m)^;; ->>HEADER<<- .*status: NOERROR,', proc.stdout)
+                or not re.search(r'(?m)^[^;\s]\S*\s+\d+\s+IN\s+A\s+[0-9.]+\s*$', proc.stdout)):
+            continue
+        successes += 1
+        latency = re.search(r'(?m)^;; Query time: (\d+) msec$', proc.stdout)
+        if latency:
+            latencies.append(float(latency.group(1)))
+    latencies.sort()
+    p50 = latencies[len(latencies) // 2] if latencies else None
+    p95 = latencies[(len(latencies) * 95 + 99) // 100 - 1] if latencies else None
     return {"success_ratio": successes / max(1, len(domains)), "p50": p50, "p95": p95}
 
 def nft_count(set_name):
@@ -20166,16 +21733,29 @@ def nftset_age(profile):
     path = f"/var/lib/dnscomplex/nftset-{profile}.last_refresh"
     try:
         return max(0, int(time.time() - os.stat(path).st_mtime))
-    except FileNotFoundError:
+    except OSError:
         return -1
+
+def valid_health(payload):
+    if not isinstance(payload, dict) or payload.get("status") not in HEALTH_STATES:
+        return False
+    checks = payload.get("checks")
+    return isinstance(checks, list) and bool(checks) and all(
+        isinstance(check, dict) and isinstance(check.get("name"), str)
+        and check.get("status") in ("ok", "warn", "fail") for check in checks
+    )
 
 def health_snapshot():
     proc = run([DNSCOMPLEX, "health", "--json"], 20)
     try:
         payload = json.loads(proc.stdout or "{}")
-    except Exception:
-        payload = {}
-    return payload
+    except (ValueError, RecursionError):
+        return {}
+    if not valid_health(payload):
+        return {}
+    if proc.returncode != (1 if payload["status"] == "unhealthy" else 0):
+        return {}
+    return {**payload, "sampled_at": int(time.time())}
 
 def ipsec_up(child, snapshot=None):
     payload = snapshot if snapshot is not None else health_snapshot()
@@ -20237,18 +21817,10 @@ def service_restart_count(name):
     except Exception:
         return 0
 
-def collect():
-    global COLLECTION_DEADLINE, COLLECTION_COMPLETE
-    COLLECTION_DEADLINE = time.monotonic() + 30
-    COLLECTION_COMPLETE = True
-    try:
-        return collect_values()
-    finally:
-        COLLECTION_DEADLINE = 0.0
-
-def collect_values():
+def collect_values(health=None):
     cfg = parse_config()
-    health = health_snapshot()
+    if health is None:
+        health = health_snapshot()
     count = read_int("/proc/sys/net/netfilter/nf_conntrack_count")
     max_count = max(read_int("/proc/sys/net/netfilter/nf_conntrack_max", 1), 1)
     dns = dns_sample()
@@ -20280,6 +21852,20 @@ def collect_values():
     data['_health'] = health
     return data
 
+def collect(health=None):
+    global COLLECTION_DEADLINE, COLLECTION_COMPLETE
+    owns_deadline = not COLLECTION_DEADLINE
+    if owns_deadline:
+        COLLECTION_DEADLINE = time.monotonic() + 30
+        COLLECTION_COMPLETE = True
+    try:
+        if health is None:
+            health = health_snapshot()
+        return collect_values(health)
+    finally:
+        if owns_deadline:
+            COLLECTION_DEADLINE = 0.0
+
 def ensure_db():
     os.makedirs(os.path.dirname(DB), exist_ok=True)
     columns = {
@@ -20310,9 +21896,38 @@ def ensure_db():
             if name not in existing and name != "ts":
                 con.execute(f"alter table samples add column {name} {kind}")
 
-def sample_values():
+def write_snapshot(path, data):
+    parent = os.path.dirname(path)
+    os.makedirs(parent, mode=0o750, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", dir=parent, delete=False, encoding="utf-8") as stream:
+        name = stream.name
+        try:
+            json.dump(data, stream, ensure_ascii=False)
+            stream.flush()
+            if stream.tell() > MAX_SNAPSHOT:
+                raise ValueError("snapshot exceeds its size limit")
+            os.replace(name, path)
+        finally:
+            if os.path.exists(name):
+                os.unlink(name)
+
+def read_snapshot(path, max_age):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or not 0 <= time.time() - info.st_mtime <= max_age:
+                return None
+            raw = stream.read(MAX_SNAPSHOT + 1)
+        if len(raw) > MAX_SNAPSHOT:
+            return None
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError, RecursionError):
+        return None
+
+def record_metrics(data):
     ensure_db()
-    data = collect()
     data["schema_version"] = 2
     columns = [
         "ts", "conntrack_usage_ratio", "dns_latency_ms", "dns_latency_p95_ms", "dns_success_ratio",
@@ -20327,70 +21942,115 @@ def sample_values():
             tuple(data.get(column, 0) for column in columns),
         )
         con.execute("delete from samples where ts < ?", (data["ts"] - 7 * 86400,))
-    publish_snapshot(data)
-    return {key: value for key, value in data.items() if key != '_health'}
-
 def sample():
-    os.makedirs(os.path.dirname(SAMPLE_LOCK), exist_ok=True)
-    fd = os.open(SAMPLE_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-    try:
-        os.fchmod(fd, 0o600)
+    os.makedirs(os.path.dirname(SAMPLE_LOCK), mode=0o750, exist_ok=True)
+    fd = os.open(SAMPLE_LOCK, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    with os.fdopen(fd, "r+") as lock:
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            return {key: value for key, value in read_snapshot().items() if key != '_health'}
-        return sample_values()
-    finally:
-        os.close(fd)
+            return (read_snapshot(SNAPSHOT, METRIC_AGE) or {}).get("metrics")
+        data = collect()
+        health = data.get("_health", {})
+        record_metrics(data)
+        write_snapshot(SNAPSHOT, {"metrics": data, "health": health})
+        return data
 
-def publish_snapshot(data):
-    raw = json.dumps(data, ensure_ascii=False, allow_nan=False).encode('utf-8')
-    if len(raw) > 1024 * 1024:
-        raise ValueError('metrics snapshot too large')
-    parent = os.path.dirname(SNAPSHOT)
-    os.makedirs(parent, exist_ok=True)
-    fd, path = tempfile.mkstemp(prefix='.metrics.', dir=parent)
+def maintenance_state():
     try:
-        with os.fdopen(fd, 'wb') as stream:
-            os.fchmod(stream.fileno(), 0o600)
-            stream.write(raw)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(path, SNAPSHOT)
-    finally:
-        if os.path.exists(path): os.unlink(path)
+        fd = os.open(MAINTENANCE_LOCK, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as lock:
+            if not stat.S_ISREG(os.fstat(lock.fileno()).st_mode):
+                return "unknown"
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return "idle"
+    except FileNotFoundError:
+        return "idle"
+    except BlockingIOError:
+        return "busy"
+    except OSError:
+        return "unknown"
 
-def read_snapshot():
-    fd = os.open(SNAPSHOT, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, 'rb') as stream:
-        import stat
-        info = os.fstat(stream.fileno())
-        age = time.time() - info.st_mtime
-        if not stat.S_ISREG(info.st_mode) or not 0 <= age <= 60:
-            raise ValueError('missing or stale metrics snapshot')
-        raw = stream.read(1024 * 1024 + 1)
-    if len(raw) > 1024 * 1024:
-        raise ValueError('metrics snapshot too large')
-    data = json.loads(raw)
-    if (not isinstance(data, dict) or not isinstance(data.get('_health'), dict) or
-            data['_health'].get('status') not in ('healthy', 'degraded', 'unhealthy') or
-            not isinstance(data.get('ts'), (int, float)) or not 0 <= time.time() - data['ts'] <= 60 or
-            not isinstance(data.get('collection_complete'), bool)):
-        raise ValueError('invalid metrics snapshot')
-    return data
+def public_health(data):
+    health = (data or {}).get("health")
+    if not valid_health(health):
+        health = {}
+    sampled_at = health.get("sampled_at")
+    if type(sampled_at) is not int or not 0 <= time.time() - sampled_at <= METRIC_AGE:
+        health = {}
+    checks = health.get("checks") or []
+    profiles = {}
+    for check in checks:
+        profile, separator, name = check["name"].partition("-")
+        if separator and profile in ("ai", "cn", "default"):
+            profiles.setdefault(profile, {})[name] = check["status"]
+    return {**health, "snapshot_version": 1, "status": health.get("status", "unknown"),
+            "checks": checks, "sampled_at": health.get("sampled_at"), "profiles": profiles,
+            "maintenance": maintenance_state()}
 
-def prometheus_text():
-    data = read_snapshot()
+def current_health():
+    return public_health(read_snapshot(SNAPSHOT, METRIC_AGE))
+
+def default_dataplane_reachable():
+    for address in ("93.184.216.34", "104.16.132.229"):
+        try:
+            with socket.create_connection((address, 443), timeout=1):
+                return True
+        except OSError:
+            continue
+    return False
+
+def sample_readiness():
+    # The router's fallback decision depends on the gateway, not an individual profile.
+    started = int(time.time())
+    dns = run(["dig", "+time=1", "+tries=1", "+short", "A", "example.com", "@127.0.0.1", "-p", "53"], 2)
+    dns_ok = False
+    if dns.returncode == 0:
+        for answer in dns.stdout.splitlines()[:16]:
+            try:
+                ipaddress.IPv4Address(answer.strip())
+            except ValueError:
+                continue
+            dns_ok = True
+            break
+    policy_chain = run(["nft", "list", "chain", "inet", "dnscomplex", "prerouting"], 2).returncode == 0
+    default_route = run(["ip", "-4", "route", "get", "1.1.1.1"], 2).returncode == 0
+    maintenance = maintenance_state()
+    forwarding_ok = (policy_chain and default_route and read_int("/proc/sys/net/ipv4/ip_forward") == 1
+                     and bool(service_up("sing-box.service")) and default_dataplane_reachable())
+    # A maintenance lock can coexist with proven gateway traffic. Missing lock evidence is unknown.
+    ready = {"snapshot_version": 1, "sampled_at": started,
+             "status": "ready" if dns_ok and forwarding_ok and maintenance != "unknown" else "unready",
+             "dns": dns_ok, "policy": forwarding_ok, "maintenance": maintenance}
+    write_snapshot(READY_SNAPSHOT, ready)
+    return ready
+
+def run_readiness_sampler():
+    while True:
+        try:
+            sample_readiness()
+        except (OSError, ValueError) as error:
+            print(f"readiness sample failed: {error}", file=sys.stderr, flush=True)
+        time.sleep(8)
+
+def gateway_ready():
+    ready = read_snapshot(READY_SNAPSHOT, READINESS_AGE) or {"status": "unknown"}
+    sampled_at = ready.get("sampled_at")
+    fresh = type(sampled_at) is int and 0 <= time.time() - sampled_at <= READINESS_AGE
+    ok = fresh and ready.get("status") == "ready" and ready.get("dns") is True and ready.get("policy") is True
+    return ok, ready if fresh else {"status": "unknown"}
+
+def prometheus_text(data, health):
     lines = [
         "# HELP dnscomplex_conntrack_usage_ratio Conntrack usage ratio.",
         "# TYPE dnscomplex_conntrack_usage_ratio gauge",
         f"dnscomplex_conntrack_usage_ratio {data['conntrack_usage_ratio']}",
         "# HELP dnscomplex_dns_latency_ms Local DNS latency in milliseconds.",
         "# TYPE dnscomplex_dns_latency_ms gauge",
-        f"dnscomplex_dns_latency_ms {data['dns_latency_ms']}",
+        f"dnscomplex_dns_latency_ms {data['dns_latency_ms'] if data['dns_latency_ms'] is not None else 'NaN'}",
         "# HELP dnscomplex_dns_latency_p95_ms Local DNS p95 latency in milliseconds.",
         "# TYPE dnscomplex_dns_latency_p95_ms gauge",
-        f"dnscomplex_dns_latency_p95_ms {data['dns_latency_p95_ms']}",
+        f"dnscomplex_dns_latency_p95_ms {data['dns_latency_p95_ms'] if data['dns_latency_p95_ms'] is not None else 'NaN'}",
         "# HELP dnscomplex_dns_success_ratio Local DNS synthetic success ratio.",
         "# TYPE dnscomplex_dns_success_ratio gauge",
         f"dnscomplex_dns_success_ratio {data['dns_success_ratio']}",
@@ -20411,90 +22071,70 @@ def prometheus_text():
     for service in SERVICES:
         key = "service_" + service.replace(".", "_").replace("-", "_")
         lines.append(f"dnscomplex_service_up{{service=\"{service}\"}} {data[key]}")
-    lines.append(f"dnscomplex_collection_complete {int(data['collection_complete'])}")
+    ready, _ = gateway_ready()
+    lines += [f'dnscomplex_gateway_ready {int(ready)}',
+              f'dnscomplex_maintenance_active {int(health["maintenance"] == "busy")}']
+    statuses = {'ok': 0, 'warn': 1, 'fail': 2}
+    for profile in ('ai', 'cn', 'default'):
+        checks = health['profiles'].get(profile, {})
+        state = checks.get('ipv4-connectivity') if profile == 'default' else checks.get('ipsec-dataplane-probe')
+        if profile != 'default' and any(checks.get(key) == 'fail' for key in ('ipsec-selected-egress', 'xray-selected-egress')):
+            state = 'fail'
+        lines.append(f'dnscomplex_profile_health_status{{profile="{profile}"}} {statuses.get(state, 3)}')
+        if health['sampled_at'] is not None:
+            lines.append(f'dnscomplex_profile_health_age_seconds{{profile="{profile}"}} {max(0, int(time.time() - health["sampled_at"]))}')
     return "\n".join(lines) + "\n"
-
-def maintenance_state():
-    try:
-        with open(MAINTENANCE_LOCK, "rb") as lock:
-            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
-    except BlockingIOError:
-        return "busy"
-    except FileNotFoundError:
-        return "idle"
-    except OSError:
-        return "unknown"
-    return "idle"
-
-def health_ok():
-    data = read_snapshot()
-    health = dict(data['_health'])
-    checks = {item['name']: item['status'] for item in health.get('checks', [])
-              if isinstance(item, dict) and 'name' in item and 'status' in item}
-    health['profiles'] = {
-        profile: {name.removeprefix(profile + '-'): state for name, state in checks.items()
-                  if name in (f'{profile}-ipsec-selected-egress', f'{profile}-ipsec-dataplane-probe',
-                              f'{profile}-xray-selected-egress')}
-        for profile in ('ai', 'cn')
-    }
-    health['maintenance'] = maintenance_state()
-    return data['collection_complete'] and health['status'] != 'unhealthy', json.dumps(health)
-
-class RequestReader:
-    def __init__(self, connection, timeout):
-        self.connection = connection
-        self.deadline = time.monotonic() + timeout
-        self.buffer = bytearray()
-    def readline(self, size=65537):
-        size = min(size if size >= 0 else 65537, 65537)
-        while True:
-            end = self.buffer.find(b'\n') + 1
-            if end or len(self.buffer) >= size:
-                end = min(end or size, size)
-                result = bytes(self.buffer[:end]); del self.buffer[:end]
-                return result
-            remaining = self.deadline - time.monotonic()
-            if remaining <= 0: raise socket.timeout('request input deadline')
-            self.connection.settimeout(remaining)
-            block = self.connection.recv(min(8192, size - len(self.buffer)))
-            if not block:
-                result = bytes(self.buffer); self.buffer.clear(); return result
-            self.buffer.extend(block)
-    def close(self):
-        self.buffer.clear()
 
 class BoundedHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
-    max_requests = 16
     request_queue_size = 32
-    def __init__(self, *args, **kwargs):
-        self.slots = threading.BoundedSemaphore(self.max_requests)
-        super().__init__(*args, **kwargs)
-    def process_request(self, request, client_address):
+
+    def __init__(self, *args):
+        self.slots = threading.BoundedSemaphore(16)
+        super().__init__(*args)
+
+    def process_request(self, request, address):
         if not self.slots.acquire(blocking=False):
             try:
                 request.settimeout(.1)
-                request.sendall(b'HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
-            except OSError: pass
-            finally: self.shutdown_request(request)
+                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(request)
             return
-        try: super().process_request(request, client_address)
+        try:
+            super().process_request(request, address)
         except BaseException:
-            self.slots.release(); raise
-    def process_request_thread(self, request, client_address):
-        try: super().process_request_thread(request, client_address)
-        finally: self.slots.release()
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, address):
+        try:
+            super().process_request_thread(request, address)
+        finally:
+            self.slots.release()
 
 class Handler(BaseHTTPRequestHandler):
-    input_timeout = 15
-    def setup(self):
-        super().setup()
-        self.rfile.close()
-        self.rfile = RequestReader(self.connection, self.input_timeout)
-    def parse_request(self):
-        result = super().parse_request()
-        self.connection.settimeout(5)
-        return result
+    input_timeout = 2
+
+    def handle_one_request(self):
+        def expire():
+            try:
+                self.connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+        timer = threading.Timer(self.input_timeout, expire)
+        timer.daemon = True
+        timer.start()
+        try:
+            super().handle_one_request()
+        except (ConnectionError, TimeoutError):
+            self.close_connection = True
+        finally:
+            timer.cancel()
+
     def log_message(self, fmt, *args):
         return
 
@@ -20507,35 +22147,41 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def do_GET(self):
-        if self.path not in ('/metrics', '/healthz', '/current'):
-            self.send(404, 'not found\n', 'text/plain; charset=utf-8')
+        if self.path in ("/", "/readyz"):
+            ok, ready = gateway_ready()
+            self.send(200 if ok else 503, json.dumps(ready), "application/json; charset=utf-8")
             return
-        try:
-            self.serve_snapshot()
-        except (BrokenPipeError, ConnectionResetError, socket.timeout):
+        if self.path not in ("/metrics", "/healthz", "/current"):
+            self.send(404, "not found\n", "text/plain; charset=utf-8")
             return
-        except (OSError, ValueError, KeyError, TypeError):
-            try:
-                self.send(503, '{"status":"unhealthy","error":"metrics snapshot unavailable"}', 'application/json; charset=utf-8')
-            except OSError: pass
-
-    def serve_snapshot(self):
-        if self.path == "/metrics":
-            self.send(200, prometheus_text(), "text/plain; version=0.0.4; charset=utf-8")
-            return
+        data = read_snapshot(SNAPSHOT, METRIC_AGE)
+        health = public_health(data)
         if self.path == "/healthz":
-            ok, body = health_ok()
-            self.send(200 if ok else 503, body, "application/json; charset=utf-8")
+            self.send(200 if health["status"] in ("healthy", "degraded") else 503,
+                      json.dumps(health, ensure_ascii=False), "application/json; charset=utf-8")
             return
-        if self.path == "/current":
-            data = read_snapshot()
-            self.send(200, json.dumps({key: value for key, value in data.items() if key != '_health'}), "application/json; charset=utf-8")
+        metrics = (data or {}).get("metrics")
+        if not isinstance(metrics, dict) or not isinstance((data or {}).get("health"), dict) or (
+            data["health"] and health["status"] == "unknown"
+        ):
+            self.send(503, '{"status":"unknown"}', "application/json; charset=utf-8")
             return
-        self.send(404, "not found\n", "text/plain; charset=utf-8")
+        if self.path == "/metrics":
+            try:
+                body = prometheus_text(metrics, health)
+            except KeyError:
+                self.send(503, '{"status":"unknown"}', "application/json; charset=utf-8")
+                return
+            self.send(200, body, "text/plain; version=0.0.4; charset=utf-8")
+        else:
+            self.send(200, json.dumps(metrics), "application/json; charset=utf-8")
 
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == "--sample":
-        print(json.dumps(sample(), ensure_ascii=False))
+        data = sample()
+        if data is None:
+            raise SystemExit("a metrics sample is in progress and there is no fresh prior sample")
+        print(json.dumps(data, ensure_ascii=False))
         return
     if len(sys.argv) > 1 and sys.argv[1] == "--current":
         try:
@@ -20547,7 +22193,9 @@ def main():
     cfg = parse_config()
     listen = cfg.get("DNSCOMPLEX_METRICS_LISTEN", "0.0.0.0")
     port = int(cfg.get("DNSCOMPLEX_METRICS_PORT", "9108"))
-    BoundedHTTPServer((listen, port), Handler).serve_forever()
+    with BoundedHTTPServer((listen, port), Handler) as server:
+        threading.Thread(target=run_readiness_sampler, daemon=True).start()
+        server.serve_forever()
 
 if __name__ == "__main__":
     main()
@@ -20574,7 +22222,7 @@ EOF
   write_file /etc/systemd/system/dnscomplex-metrics-sample.service <<'EOF'
 [Unit]
 Description=Record dnscomplex metrics sample
-After=network-online.target dnscomplex-metrics.service
+After=network-online.target dnscomplex-metrics.service dnscomplex-restore-services.service
 
 [Service]
 Type=oneshot
@@ -20588,20 +22236,20 @@ EOF
 Description=Sample dnscomplex metrics for management trends
 
 [Timer]
-# Arm the first sample from timer activation, without a previous boot stamp.
-OnActiveSec=1s
-OnUnitInactiveSec=15s
-AccuracySec=1s
+OnActiveSec=5s
+OnUnitActiveSec=60s
+AccuracySec=10s
 Unit=dnscomplex-metrics-sample.service
 
 [Install]
 WantedBy=timers.target
 EOF
 
-  write_file /etc/prometheus/dnscomplex.rules.yml <<'EOF'
+  write_file /etc/prometheus/dnscomplex.rules.yml <<'DNSCOMPLEX_PROM_RULES'
 groups:
   - name: dnscomplex
     rules:
+      # Existing dnscomplex metric alerts retained from the installer rule set.
       - alert: DnscomplexConntrackHigh
         expr: dnscomplex_conntrack_usage_ratio > 0.70
         for: 5m
@@ -20665,6 +22313,163 @@ groups:
           severity: warning
         annotations:
           summary: AdGuard DNS cache is enabled; SmartDNS should be the cache authority
+
+      # The scraper is configured for loopback only. A failed/503 exporter scrape
+      # is surfaced by Prometheus' built-in up metric.
+      - alert: DnscomplexExporterUnavailable
+        expr: up{job="dnscomplex"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: dnscomplex metrics exporter is unavailable
+      - alert: DnscomplexGatewayNotReady
+        expr: dnscomplex_gateway_ready == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: dnscomplex gateway is not ready
+      - alert: DnscomplexGatewayReadinessMissing
+        expr: up{job="dnscomplex"} == 1 unless on(job) dnscomplex_gateway_ready
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: dnscomplex gateway readiness metric is missing
+      - alert: DnscomplexProfileHealthWarning
+        expr: dnscomplex_profile_health_status{profile=~"ai|cn|default"} == 1
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: dnscomplex profile health needs attention
+      - alert: DnscomplexProfileHealthFailed
+        expr: dnscomplex_profile_health_status{profile=~"ai|cn|default"} == 2
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: dnscomplex profile health check failed
+      - alert: DnscomplexProfileHealthUnknown
+        expr: dnscomplex_profile_health_status{profile=~"ai|cn|default"} == 3
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: dnscomplex profile health evidence is unknown
+      - alert: DnscomplexProfileHealthStale
+        expr: dnscomplex_profile_health_age_seconds{profile=~"ai|cn|default"} > 300
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: dnscomplex profile health sample is stale
+      - alert: DnscomplexProfileHealthMissing
+        expr: |
+          absent(dnscomplex_profile_health_status{profile="ai"})
+          or absent(dnscomplex_profile_health_status{profile="cn"})
+          or absent(dnscomplex_profile_health_status{profile="default"})
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: dnscomplex profile health metric is missing
+DNSCOMPLEX_PROM_RULES
+  local metrics_scrape=${DNSCOMPLEX_METRICS_LISTEN:-127.0.0.1}
+  [[ "$metrics_scrape" != 0.0.0.0 ]] || metrics_scrape=127.0.0.1
+  write_file /etc/prometheus/dnscomplex.prometheus.yml <<DNSCOMPLEX_PROM_CONFIG
+# Start Prometheus with --web.listen-address=127.0.0.1:9090 and Alertmanager
+# with --web.listen-address=127.0.0.1:9093 to keep their UIs on loopback too.
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - dnscomplex.rules.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets:
+            - 127.0.0.1:9093
+
+scrape_configs:
+  - job_name: dnscomplex
+    static_configs:
+      - targets:
+          - $metrics_scrape:$DNSCOMPLEX_METRICS_PORT
+DNSCOMPLEX_PROM_CONFIG
+  write_file /etc/prometheus/dnscomplex.alertmanager.yml <<'DNSCOMPLEX_ALERT_CONFIG'
+global:
+  resolve_timeout: 5m
+
+route:
+  receiver: dnscomplex-local-test
+  group_by: ['alertname', 'severity', 'profile']
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  routes:
+    - matchers:
+        - severity="critical"
+      receiver: dnscomplex-local-test-critical
+      group_wait: 10s
+    - matchers:
+        - severity="warning"
+      receiver: dnscomplex-local-test-warning
+
+receivers:
+  # Default receiver intentionally has no notification integration. Alerts remain
+  # local in Alertmanager; configure delivery only in a private deployment file.
+  - name: dnscomplex-local-test
+  - name: dnscomplex-local-test-critical
+  - name: dnscomplex-local-test-warning
+  # 選配 loopback webhook。此 receiver 雖已定義但預設 route 不會使用；
+  # 如要通知，請複製本檔至私人設定並把所需 severity route 指向它。
+  # 外部目的地或憑證只能另外明確放在私人設定，不要提交到此範例。
+  - name: dnscomplex-loopback-webhook
+    webhook_configs:
+      - url: http://127.0.0.1:9099/alerts
+        send_resolved: true
+DNSCOMPLEX_ALERT_CONFIG
+
+  write_file /etc/systemd/system/dnscomplex-prometheus.service <<'EOF'
+[Unit]
+Description=dnscomplex local metrics and alert evaluation
+After=dnscomplex-metrics.service dnscomplex-alertmanager.service
+
+[Service]
+DynamicUser=yes
+StateDirectory=dnscomplex-prometheus
+LoadCredential=prometheus.yml:/etc/prometheus/dnscomplex.prometheus.yml
+LoadCredential=dnscomplex.rules.yml:/etc/prometheus/dnscomplex.rules.yml
+ExecStart=/usr/local/libexec/dnscomplex-prometheus --config.file=${CREDENTIALS_DIRECTORY}/prometheus.yml --storage.tsdb.path=/var/lib/dnscomplex-prometheus --storage.tsdb.retention.time=7d --web.listen-address=127.0.0.1:9090
+Restart=on-failure
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+  write_file /etc/systemd/system/dnscomplex-alertmanager.service <<'EOF'
+[Unit]
+Description=dnscomplex local Alertmanager
+
+[Service]
+DynamicUser=yes
+StateDirectory=dnscomplex-alertmanager
+LoadCredential=alertmanager.yml:/etc/prometheus/dnscomplex.alertmanager.yml
+ExecStart=/usr/local/libexec/dnscomplex-alertmanager --config.file=${CREDENTIALS_DIRECTORY}/alertmanager.yml --storage.path=/var/lib/dnscomplex-alertmanager --web.listen-address=127.0.0.1:9093 --cluster.listen-address=
+Restart=on-failure
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target
 EOF
 }
 
@@ -20818,6 +22623,14 @@ def main():
     if args.config and os.path.isfile(args.config):
         with open(args.config, "r", encoding="utf-8", errors="replace") as handle:
             config_text = handle.read()
+        if 'secret://' in config_text:
+            sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'dnscomplex-config'))
+            from secret_store import read_config, resolve_config
+            try:
+                values = resolve_config(read_config(args.config), os.path.join(os.path.dirname(args.config), 'secrets'))
+            except (ValueError, OSError):
+                raise SystemExit('secret redaction context unavailable') from None
+            config_text = '\n'.join(key + '=' + shlex.quote(value) for key, value in values.items())
     sys.stdout.write(redact(sys.stdin.read(), config_text))
 
 
@@ -20907,6 +22720,9 @@ SCHEMA_KEYS = (
     'CN_XRAY_OUTBOUND_JSON',
     'DNSCOMPLEX_WEB_LISTEN',
     'DNSCOMPLEX_WEB_PORT',
+    'DNSCOMPLEX_WEB_HTTPS_PORT',
+    'DNSCOMPLEX_WEB_TLS_MODE',
+    'DNSCOMPLEX_WEB_ACCESS_CIDRS',
     'DNSCOMPLEX_WEB_PASSWORD',
     'DNSCOMPLEX_METRICS_LISTEN',
     'DNSCOMPLEX_METRICS_PORT',
@@ -21100,6 +22916,14 @@ def _json_object(pairs):
             raise CandidateError('config JSON contains a duplicate key')
         value[key] = item
     return value
+
+
+def load_effective_config(path, allowed_keys):
+    values = parse_env_file(path, allowed_keys)
+    if any(values.get(key, '').startswith('secret://') for key in SECRET_KEYS):
+        from secret_store import resolve_config
+        return resolve_config(values, os.path.join(os.path.dirname(os.path.abspath(path)), 'secrets'))
+    return values
 
 
 def merge_updates(current, update_path):
@@ -22223,6 +24047,8 @@ HOST = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.(?:ptoserver\.com|poin
 FRESH = 600
 NODE_BUDGET = 70
 REPORT_LIMIT = 2 * 1024 * 1024
+JOB_RETENTION = 7 * 24 * 60 * 60
+JOB_LIMIT = 64
 
 
 class Reject(Exception):
@@ -22273,7 +24099,11 @@ def save(path, value):
 def load_config():
     sys.path.insert(0, '/usr/local/lib/dnscomplex-config')
     from candidate import ALLOWED_KEYS, parse_env_file
-    return parse_env_file(str(CONFIG), ALLOWED_KEYS)
+    values = parse_env_file(str(CONFIG), ALLOWED_KEYS)
+    if any(str(value).startswith('secret://') for value in values.values()):
+        from secret_store import resolve_config
+        return resolve_config(values, CONFIG.parent / 'secrets')
+    return values
 
 
 def fingerprint(profile, cfg):
@@ -22309,24 +24139,195 @@ def state_path(profile):
     return ROOT / (profile + '.json')
 
 
+def job_path(job_id, profile):
+    if not valid_job_id(job_id) or profile not in PROFILES:
+        raise Reject('背景工作編號不正確。')
+    base = ROOT / 'jobs'
+    directory = base / job_id
+    for path in (ROOT, base, directory):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISDIR(info.st_mode):
+            raise Reject('背景工作路徑不正確。')
+    return directory / (profile + '.json')
+
+
+def valid_job_id(value):
+    return isinstance(value, str) and re.fullmatch(r'[0-9a-f]{32}', value) is not None
+
+
+def save_job(job):
+    if not isinstance(job, dict) or not valid_job_id(job.get('id')):
+        raise Reject('背景工作編號不正確。')
+    job = {**job, 'created_at': job.get('created_at', time.time())}
+    try:
+        ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not stat.S_ISDIR(ROOT.lstat().st_mode):
+            raise Reject('背景工作路徑不正確。')
+        base = ROOT / 'jobs'
+        base.mkdir(mode=0o700, exist_ok=True)
+        if not stat.S_ISDIR(base.lstat().st_mode):
+            raise Reject('背景工作路徑不正確。')
+    except OSError:
+        raise Reject('背景工作路徑不正確。') from None
+    directory = base / job['id']
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not stat.S_ISDIR(directory.lstat().st_mode):
+        raise Reject('背景工作路徑不正確。')
+    save(directory / 'job.json', job)
+    save(ROOT / 'job.json', job)
+    prune_jobs(protected=(job['id'],))
+
+
+def prune_jobs(now=None, protected=()):
+    """Keep at most 64 recent job snapshots; never delete a known active job."""
+    now = time.time() if now is None else now
+    base = ROOT / 'jobs'
+    try:
+        base_info = base.lstat()
+    except FileNotFoundError:
+        return []
+    except OSError:
+        return []
+    if not stat.S_ISDIR(base_info.st_mode):
+        return []
+    protected = {job_id for job_id in protected if valid_job_id(job_id)}
+    try:
+        active = job_active()
+    except (OSError, subprocess.SubprocessError):
+        # If activity cannot be determined, retain snapshots for a later cleanup.
+        return []
+    if active:
+        try:
+            current = read_json(ROOT / 'job.json', REPORT_LIMIT)
+        except (OSError, ValueError, TypeError):
+            return []
+        active_id = current.get('id') if isinstance(current, dict) else None
+        if not valid_job_id(active_id):
+            return []
+        protected.add(active_id)
+
+    entries = []
+    try:
+        children = list(base.iterdir())
+    except OSError:
+        return []
+    for child in children:
+        if not valid_job_id(child.name):
+            continue
+        try:
+            info = child.lstat()
+            if not stat.S_ISDIR(info.st_mode):
+                continue
+            metadata = read_json(child / 'job.json', REPORT_LIMIT)
+            created_at = metadata.get('created_at') if isinstance(metadata, dict) else None
+            if not isinstance(created_at, (int, float)) or not 0 <= created_at <= now + 300:
+                created_at = info.st_mtime
+        except (OSError, ValueError, TypeError):
+            try:
+                created_at = child.lstat().st_mtime
+            except OSError:
+                continue
+        entries.append((child.name, float(created_at)))
+
+    removed = []
+    retained = []
+    for job_id, created_at in entries:
+        if now - created_at > JOB_RETENTION and job_id not in protected:
+            try:
+                shutil.rmtree(base / job_id)
+                removed.append(job_id)
+            except OSError:
+                retained.append((job_id, created_at))
+        else:
+            retained.append((job_id, created_at))
+
+    protected_entries = [entry for entry in retained if entry[0] in protected]
+    ordinary = sorted((entry for entry in retained if entry[0] not in protected),
+                      key=lambda entry: (entry[1], entry[0]), reverse=True)
+    keep_count = max(JOB_LIMIT - len(protected_entries), 0)
+    keep = {entry[0] for entry in protected_entries + ordinary[:keep_count]}
+    for job_id, _created_at in retained:
+        if job_id not in keep:
+            try:
+                shutil.rmtree(base / job_id)
+                removed.append(job_id)
+            except OSError:
+                pass
+    return sorted(removed)
+
+
+def save_report(profile, value):
+    save(state_path(profile), value)
+    if value.get('job_id'):
+        path = job_path(value['job_id'], profile)
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        save(path, value)
+
+
 def idle():
     return {'state': 'idle', 'results': [], 'recommended': None, 'services': [], 'message': ''}
 
 
-def status(profile, public=True):
+def status(profile, public=True, job_id=None):
     try:
-        value = read_json(state_path(profile), REPORT_LIMIT)
+        value = read_json(job_path(job_id, profile) if job_id else state_path(profile), REPORT_LIMIT)
     except FileNotFoundError:
         value = idle()
     if not public:
         return value
-    allowed = ('state', 'results', 'recommended', 'services', 'message', 'tested_at', 'completed', 'total')
+    allowed = ('state', 'results', 'recommended', 'services', 'message', 'tested_at', 'completed', 'total',
+               'job_id', 'current_profile', 'current_hostname', 'estimate_seconds')
     result = {key: value[key] for key in allowed if key in value}
+    now = time.time()
+    if 'results' in value:
+        results = []
+        for item in value['results']:
+            tested_at = item.get('tested_at', value.get('tested_at', 0))
+            fresh = isinstance(tested_at, (int, float)) and 0 <= now - tested_at <= FRESH
+            results.append({**item, 'fresh': fresh,
+                            'expires_at': tested_at + FRESH if isinstance(tested_at, (int, float)) else None})
+        result['results'] = results
+        eligible = [item for item in results if item.get('passed') is True and item['fresh'] and
+                    (profile != 'cn' or item.get('country') == 'CN')]
+        result['recommended'] = eligible[0]['hostname'] if eligible else None
     if value.get('state') == 'ready' and time.time() - value.get('tested_at', 0) > FRESH:
-        result.update(state='idle', recommended=None, message='實測結果已過期，請重新實測。')
+        result.update(message='部分或全部實測結果已過期，請重測欲套用的節點。')
     if (ROOT / 'recovery').exists() and value.get('state') not in ('applying',):
         result.update(state='recovery-required', recommended=None, message='有未確認的套用回復，暫停新操作。')
     return result
+
+
+def rank_results(profile, candidates, results, services, now=None):
+    """Order candidates by region policy, fresh evidence, service stability and latency."""
+    now = time.time() if now is None else now
+    by_host = {item.get('hostname'): item for item in results}
+    allowed = PROFILES[profile]
+
+    def key(candidate):
+        result = by_host.get(candidate['hostname'], {})
+        policy_ok = result.get('country') in allowed
+        tested_at = result.get('tested_at', 0)
+        fresh = 0 <= now - tested_at <= FRESH
+        attempts = result.get('attempts') or []
+        relevant = [item for item in attempts if not services or item.get('service') in services]
+        successes = result.get('successes') or []
+        rate = len([item for item in successes if not services or item in services]) / max(len(relevant), 1)
+        latency = result.get('latency_ms') if isinstance(result.get('latency_ms'), (int, float)) else float('inf')
+        return (not policy_ok, not (result.get('passed') is True and fresh), not fresh, -rate,
+                latency, candidate.get('city', ''), candidate['hostname'])
+
+    ranked = []
+    for candidate in sorted(candidates, key=key):
+        result = by_host.get(candidate['hostname'], {})
+        tested_at = result.get('tested_at', 0)
+        ranked.append({**candidate, 'fresh': bool(result) and 0 <= now - tested_at <= FRESH,
+                       'service_rate': len(result.get('successes', [])) / max(len(result.get('attempts', [])), 1) if result else None,
+                       'latency_ms': result.get('latency_ms'),
+                       'passed': result.get('passed') is True and result.get('country') in allowed})
+    return ranked
 
 
 def job_active():
@@ -22408,13 +24409,15 @@ def admit(action, raw):
         runs = job.get('runs', [])
         total = sum(len(run['hostnames']) for run in runs)
         targets = [run['profile'] for run in runs] if action == 'test' else [profile]
+        job['estimate_seconds'] = total * (NODE_BUDGET + 15) if runs else 480
+        save_job(job)
         if action == 'test':
             for run in runs:
-                save(state_path(run['profile']), {**idle(), 'state': 'testing', 'services': run['services'],
-                                                 'completed': 0, 'total': total, 'message': '等候實測。'})
+                save_report(run['profile'], {**idle(), 'job_id': job['id'], 'state': 'testing', 'services': run['services'],
+                                             'completed': 0, 'total': total, 'estimate_seconds': job['estimate_seconds'],
+                                             'message': '等待背景實測。'})
         else:
-            save(state_path(profile), {**job['evidence'], 'state': 'applying', 'message': ''})
-        save(ROOT / 'job.json', job)
+            save_report(profile, {**job['evidence'], 'job_id': job['id'], 'state': 'applying', 'message': '背景套用工作已啟動。'})
         path = str(Path(__file__).resolve())
         try:
             subprocess.run(['/usr/bin/systemd-run', '--quiet', '--collect', '--no-block', '--unit=' + UNIT,
@@ -22425,9 +24428,10 @@ def admit(action, raw):
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except (OSError, subprocess.SubprocessError):
             for target in targets:
-                save(state_path(target), {**idle(), 'state': 'failed', 'message': '無法啟動背景工作。'})
+                save_report(target, {**idle(), 'job_id': job['id'], 'state': 'failed', 'message': '無法啟動背景工作。'})
             raise Reject('暫時無法啟動背景工作。') from None
-    return {'state': 'accepted', 'total': total} if action == 'test' else {'state': 'accepted'}
+    return {'state': 'accepted', 'job_id': job['id'], 'total': total,
+            'estimate_seconds': job['estimate_seconds']} if action == 'test' else {'state': 'accepted', 'job_id': job['id']}
 
 
 def continuous_ike(before, after, started):
@@ -22464,6 +24468,11 @@ def test_nodes(job):
         if run['proof'] != fingerprint(profile, cfg):
             raise Reject('分流設定已變更，請再實測。')
         for host in run['hostnames']:
+            for target, report in reports.items():
+                save_report(target, {**report, 'job_id': job['id'], 'completed': completed, 'total': total,
+                                     'current_profile': profile, 'current_hostname': host,
+                                     'estimate_seconds': max(total - completed, 0) * (NODE_BUDGET + 15),
+                                     'message': f'正在測試 {profile.upper()} · {host}；已完成 {completed}／{total} 個節點。'})
             started = time.time()
             before = read_active_profiles()
             result = probe(host, profile, run['services'], cfg[f'{profile.upper()}_IPSEC_USERNAME'],
@@ -22476,8 +24485,10 @@ def test_nodes(job):
             reports[profile]['results'].append(result)
             completed += 1
             for target, report in reports.items():
-                save(state_path(target), {**report, 'completed': completed, 'total': total,
-                                          'message': f'已完成 {completed}／{total} 個節點。'})
+                save_report(target, {**report, 'job_id': job['id'], 'completed': completed, 'total': total,
+                                     'current_profile': profile, 'current_hostname': host,
+                                     'estimate_seconds': max(total - completed, 0) * (NODE_BUDGET + 15),
+                                     'message': f'已完成 {completed}／{total} 個節點；目前處理 {profile.upper()} · {host}。'})
     now = time.time()
     for run in runs:
         report = reports[run['profile']]
@@ -22485,7 +24496,7 @@ def test_nodes(job):
                         key=lambda r: (-len(r['successes']) / max(len(r['attempts']), 1), r['latency_ms'], r['hostname']))
         message = '已完成實測。' if passed else ('合格結果已過期，請重測欲套用的節點。' if any(r['passed'] for r in report['results'])
                                            else '沒有合格節點，保留目前設定。')
-        save(state_path(run['profile']), {**report, 'state': 'ready', 'completed': completed, 'total': total,
+        save_report(run['profile'], {**report, 'job_id': job['id'], 'state': 'ready', 'completed': completed, 'total': total,
                                          'tested_at': now, 'proof': run['proof'], 'message': message,
                                          'recommended': passed[0]['hostname'] if passed else None})
 
@@ -22510,7 +24521,7 @@ def work(job):
             value = {**previous, **{key: result[key] for key in ('state', 'message')}, 'recommended': None}
         else:
             value = result
-        save(state_path(target), value)
+            save_report(target, {**value, 'job_id': job['id']})
 
 
 def main():
@@ -22527,7 +24538,7 @@ def main():
         else:
             if (ROOT / 'recovery').is_dir():
                 from purevpn_apply import recover
-                save(state_path(job['profile']), recover(job))
+                save_report(job['profile'], {**recover(job), 'job_id': job['id']})
             else:
                 for target in [run['profile'] for run in job.get('runs', [])] or [job['profile']]:
                     report = status(target, public=False)
@@ -22538,7 +24549,7 @@ def main():
         if command == 'catalog':
             response = catalog()
         elif command == 'status':
-            response = status(sys.argv[2])
+            response = status(sys.argv[2], job_id=sys.argv[3] if len(sys.argv) > 3 else None)
         elif command in ('test', 'apply'):
             response = admit(command, json.loads(sys.stdin.buffer.read(8193)))
         else:
@@ -22568,6 +24579,7 @@ DNSCOMPLEX_PUREVPN_PUREVPN_SELECT_PY
   #purevpnSelector [type="button"]:disabled { opacity:.55; cursor:not-allowed; }
   #purevpnSelector .purevpn-result-detail { display:block; margin-top:4px; color:var(--muted); }
   #purevpnSelector td:nth-child(3) { overflow-wrap:anywhere; }
+  #purevpnSelector .purevpn-progress { margin:10px 0; }
 </style>
 <section id="purevpnSelector" aria-labelledby="purevpnTitle">
   <div class="section-head">
@@ -22605,8 +24617,10 @@ DNSCOMPLEX_PUREVPN_PUREVPN_SELECT_PY
       <button type="button" id="purevpnTestSelected">實測所選節點</button>
       <button type="button" id="purevpnTestFiltered">實測目前篩選</button>
       <button type="button" id="purevpnTestAll">實測全部節點（AI／CN）</button>
+      <button type="button" id="purevpnShowAll" aria-pressed="false">顯示全部候選</button>
       <span class="form-hint" id="purevpnTestHint"></span>
     </div>
+    <div id="purevpnProgress" class="purevpn-progress" aria-live="polite"></div>
     <div id="purevpnTableWrap" style="overflow-x:auto">
       <table aria-label="PureVPN 候選節點">
         <thead><tr><th scope="col">選擇</th><th scope="col">地區 / 城市</th><th scope="col">伺服器</th><th scope="col">健康</th><th scope="col">推薦</th></tr></thead>
@@ -22633,6 +24647,8 @@ DNSCOMPLEX_PUREVPN_PUREVPN_SELECT_PY
   let busy = false;
   let selection = '';
   let freshEvidence = null;
+  let currentJobId = '';
+  let showAll = false;
   let statusRequest = 0;
   let lastExpiryCheck = Date.now();
 
@@ -22663,6 +24679,44 @@ DNSCOMPLEX_PUREVPN_PUREVPN_SELECT_PY
   }
   function selectedServices() {
     return [...$('purevpnServices').querySelectorAll('input[type="checkbox"]:checked')].map((input) => input.value);
+  }
+  function saveServices() {
+    try { localStorage.setItem(`purevpn-services-${profile}`, JSON.stringify(selectedServices())); } catch { /* Storage can be disabled. */ }
+  }
+  function restoreServices() {
+    let saved = [];
+    try { saved = JSON.parse(localStorage.getItem(`purevpn-services-${profile}`) || '[]'); } catch { saved = []; }
+    const allowed = new Set((catalog?.services || []).map((service) => service.id));
+    const choices = saved.filter((service) => allowed.has(service));
+    if (!choices.length && profile === 'ai') choices.push('openai');
+    $('purevpnServices').querySelectorAll('input[type="checkbox"]').forEach((input) => { input.checked = choices.includes(input.value); });
+  }
+  function saveFilters() {
+    try { localStorage.setItem(`purevpn-filters-${profile}`, JSON.stringify({region:$('purevpnRegion').value, city:$('purevpnCity').value})); } catch { /* Storage can be disabled. */ }
+  }
+  function restoreFilters() {
+    let saved = {};
+    try { saved = JSON.parse(localStorage.getItem(`purevpn-filters-${profile}`) || '{}'); } catch { saved = {}; }
+    if ([...$('purevpnRegion').options].some((option) => option.value === saved.region)) $('purevpnRegion').value = saved.region;
+    updateFilters();
+    if ([...$('purevpnCity').options].some((option) => option.value === saved.city)) $('purevpnCity').value = saved.city;
+  }
+  function rankedCandidates(items) {
+    const policy = profile === 'cn' ? new Set(['CN']) : allowedAiRegions;
+    return [...items].sort((a, b) => {
+      const ar = resultFor(a.hostname), br = resultFor(b.hostname);
+      const score = (item, result) => {
+        const fresh = result && Date.now() - (result.tested_at ?? report?.tested_at) * 1000 < evidenceTtlMs;
+        const valid = Boolean(result?.passed) && policy.has(String(result.country || '').toUpperCase());
+        const successRate = (result?.successes || []).filter((service) => profile === 'cn' || selectedServices().includes(service)).length /
+          Math.max((result?.attempts || []).filter((attempt) => profile === 'cn' || selectedServices().includes(attempt.service)).length, 1);
+        return [valid ? 0 : 1, valid && fresh ? 0 : 1, fresh ? 0 : 1, -successRate,
+          Number.isFinite(result?.latency_ms) ? result.latency_ms : Number.MAX_SAFE_INTEGER, item.city || '', item.hostname];
+      };
+      const aa = score(a, ar), bb = score(b, br);
+      for (let i = 0; i < aa.length; i++) if (aa[i] !== bb[i]) return aa[i] < bb[i] ? -1 : 1;
+      return 0;
+    });
   }
   function updateFilters() {
     const rows = candidates();
@@ -22701,7 +24755,16 @@ DNSCOMPLEX_PUREVPN_PUREVPN_SELECT_PY
     $('purevpnState').textContent = statusLabels[report?.state] || statusLabels.idle;
     $('purevpnState').className = report?.state === 'failed' || report?.state === 'recovery-required' ? 'bad' : '';
     $('purevpnApply').textContent = `確認並套用到 ${profile.toUpperCase()}`;
-    const eligible = filteredCandidates();
+    const ranked = rankedCandidates(filteredCandidates());
+    const eligible = showAll ? ranked : ranked.slice(0, 5);
+    const recommendedHost = ranked.find((item) => item.passed && item.fresh)?.hostname;
+    $('purevpnShowAll').textContent = showAll ? '只看建議短清單' : `顯示全部候選（${ranked.length}）`;
+    $('purevpnShowAll').setAttribute('aria-pressed', String(showAll));
+    const done = Number(report?.completed || 0), total = Number(report?.total || 0);
+    const estimate = Number(report?.estimate_seconds || 0);
+    $('purevpnProgress').textContent = report?.state === 'testing' ?
+      `實測進度：${done}／${total}；目前 ${report.current_profile ? report.current_profile.toUpperCase() + ' · ' : ''}${report.current_hostname || '準備下一項'}。${estimate ? `預估剩餘 ${Math.ceil(estimate / 60)} 分鐘。` : ''}` :
+      (report?.results?.length ? `本次完成 ${report.completed || report.results.length}／${report.total || report.results.length} 項。` : '');
     const rows = $('purevpnRows');
     rows.replaceChildren();
     if (!eligible.length) {
@@ -22730,9 +24793,14 @@ DNSCOMPLEX_PUREVPN_PUREVPN_SELECT_PY
         if (details.length) { const small = document.createElement('small'); small.className = 'purevpn-result-detail'; small.textContent = details.join(' · '); health.append(small); }
       }
       const recommended = document.createElement('td');
-      const isRecommended = report?.recommended === item.hostname && isEvidenceFresh() && freshResult(result);
-      if (isRecommended) { const badge = document.createElement('span'); badge.className = 'badge ok'; badge.textContent = '實測推薦'; recommended.append(badge); }
+      const isRecommended = item.hostname === recommendedHost && report?.state === 'ready';
+      if (isRecommended) { const badge = document.createElement('span'); badge.className = 'badge ok'; badge.textContent = `推薦${Number.isFinite(result.latency_ms) ? ` · ${result.latency_ms} ms` : ''}`; recommended.append(badge); }
       else recommended.textContent = item.hostname === current.hostname ? '目前使用' : '—';
+      if (result?.expires_at) {
+        const expiry = document.createElement('small'); expiry.className = 'purevpn-result-detail';
+        expiry.textContent = result.fresh === false || !freshResult(result) ? '證據已過期' : `有效至 ${new Date(result.expires_at * 1000).toLocaleTimeString()}`;
+        health.append(expiry);
+      }
       tr.append(choose, place, host, health, recommended); rows.append(tr);
     }
     const target = applyTarget();
@@ -22740,20 +24808,23 @@ DNSCOMPLEX_PUREVPN_PUREVPN_SELECT_PY
     if (!isEvidenceFresh()) $('purevpnApplyHelp').textContent = '請先完成實測，結果有效 10 分鐘。';
     else if (!target) $('purevpnApplyHelp').textContent = profile === 'cn' ? '只接受通過實測且出口國家為中國大陸（CN）的新節點；沒有合資格節點時保留原設定。' : '請選擇已通過指定服務實測、且不是目前節點的新節點。';
     else $('purevpnApplyHelp').textContent = `準備將 ${target} 套用到 ${profile.toUpperCase()}；按下後會再次確認。`;
-    $('purevpnTestHint').textContent = `${eligible.length} 個符合篩選 · 共 ${catalog?.candidates?.length || 0} 個候選`;
+    $('purevpnTestHint').textContent = `${showAll ? `顯示 ${eligible.length}` : `建議短清單 ${eligible.length} 項`} · 篩選後 ${ranked.length} 項 · 共 ${catalog?.candidates?.length || 0} 個候選`;
   }
   function setProfile(next) {
+    saveFilters();
     profile = next;
     selection = '';
     report = null;
     freshEvidence = null;
+    showAll = false;
+    try { currentJobId = localStorage.getItem(`purevpn-job-${profile}`) || ''; } catch { currentJobId = ''; }
     for (const tab of root.querySelectorAll('[data-purevpn-profile]')) tab.setAttribute('aria-selected', String(tab.dataset.purevpnProfile === profile));
     $('purevpnPanel').setAttribute('aria-labelledby', `purevpnTab${profile === 'ai' ? 'Ai' : 'Cn'}`);
     $('purevpnRegion').replaceChildren(new Option('全部地區', ''));
     const regions = [...new Set(candidates().map(canonicalRegion).filter(Boolean))].sort();
     for (const region of regions) $('purevpnRegion').add(new Option(regionLabel(region), region));
     $('purevpnRegion').value = '';
-    updateFilters();
+    restoreFilters();
     $('purevpnServicePicker').hidden = profile !== 'ai';
     setNotice(profile === 'cn' ? 'CN 只接受中國大陸出口' : 'AI 服務實測', profile === 'cn' ? '測試時會核對出口國家為 CN；香港節點不會作為後備。' : '第 1 階段只測試美國、日本、台灣、英國及澳洲節點。');
     loadStatus().catch((error) => setNotice('讀取測試狀態失敗', error.message, ''));
@@ -22777,13 +24848,14 @@ DNSCOMPLEX_PUREVPN_PUREVPN_SELECT_PY
       $('purevpnCollectedAt').textContent = `清單時間：${collected && !Number.isNaN(collected.valueOf()) ? collected.toLocaleString() : '未知'}`;
       $('purevpnRegion').replaceChildren(new Option('全部地區', ''));
       for (const region of [...new Set(candidates().map(canonicalRegion).filter(Boolean))].sort()) $('purevpnRegion').add(new Option(regionLabel(region), region));
-      updateFilters();
+      restoreFilters();
       $('purevpnServices').replaceChildren();
       for (const service of (catalog.services || [])) {
         const label = document.createElement('label'); label.className = 'badge'; label.style.cursor = 'pointer';
-        const input = document.createElement('input'); input.type = 'checkbox'; input.value = service.id; input.checked = service.id === 'openai'; input.style.width = 'auto'; input.style.margin = '0 5px 0 0'; input.disabled = busy;
+        const input = document.createElement('input'); input.type = 'checkbox'; input.value = service.id; input.checked = false; input.style.width = 'auto'; input.style.margin = '0 5px 0 0'; input.disabled = busy;
         label.append(input, document.createTextNode(service.label || service.id)); $('purevpnServices').append(label);
       }
+      restoreServices();
       setNotice('節點清單已載入', `${candidates().length} 個 ${profile.toUpperCase()} 候選節點。${profile === 'cn' ? '只列出中國大陸節點。' : 'AI 候選限美國、日本、台灣、英國及澳洲。'}`);
       await loadStatus();
     } catch (error) {
@@ -22799,7 +24871,7 @@ DNSCOMPLEX_PUREVPN_PUREVPN_SELECT_PY
     if (!catalog) return;
     const requestedProfile = profile;
     const request = ++statusRequest;
-    const data = await apiJson(`/api/purevpn/status?profile=${encodeURIComponent(requestedProfile)}`);
+    const data = await apiJson(`/api/purevpn/status?profile=${encodeURIComponent(requestedProfile)}${currentJobId ? `&job_id=${encodeURIComponent(currentJobId)}` : ''}`);
     if (request !== statusRequest || requestedProfile !== profile) return data;
     report = data;
     freshEvidence = null;
@@ -22837,6 +24909,15 @@ DNSCOMPLEX_PUREVPN_PUREVPN_SELECT_PY
       const payload = {profile, services, scope, ...filter};
       if (scope === 'selected') payload.hostnames = candidatesToTest;
       const accepted = await apiJson('/api/purevpn/test', {method:'POST', headers, body:JSON.stringify(payload)});
+      currentJobId = accepted.job_id || '';
+      if (currentJobId) {
+        try {
+          localStorage.setItem(`purevpn-job-${profile}`, currentJobId);
+          if (scope === 'all') localStorage.setItem('purevpn-job-cn', currentJobId);
+        } catch { /* The in-page poll still tracks this job. */ }
+      }
+      report = {state:'testing', job_id:currentJobId, completed:0, total:accepted.total, estimate_seconds:accepted.estimate_seconds};
+      render();
       const next = await waitForStatus('testing', Math.max(480000, (85 * accepted.total + 150) * 1000));
       if (['ready', 'applied'].includes(next?.state)) {
         const reportedHosts = new Set((next.results || []).map((result) => result.hostname));
@@ -22863,7 +24944,9 @@ DNSCOMPLEX_PUREVPN_PUREVPN_SELECT_PY
     setNotice(`正在套用到 ${destination}…`, hostname);
     try {
       const headers = {'Content-Type':'application/json', 'X-Dnscomplex-PureVPN':'1'};
-      await apiJson('/api/purevpn/apply', {method:'POST', headers, body:JSON.stringify({profile, hostname})});
+      const accepted = await apiJson('/api/purevpn/apply', {method:'POST', headers, body:JSON.stringify({profile, hostname})});
+      currentJobId = accepted.job_id || currentJobId;
+      try { if (currentJobId) localStorage.setItem(`purevpn-job-${profile}`, currentJobId); } catch { /* The in-page poll still tracks this job. */ }
       const next = await waitForStatus('applying');
       if (next.state === 'applied') {
         await loadCatalog();
@@ -22886,9 +24969,10 @@ DNSCOMPLEX_PUREVPN_PUREVPN_SELECT_PY
       }
     });
   });
-  $('purevpnRegion').addEventListener('change', () => { updateFilters(); selection = ''; render(); });
-  $('purevpnCity').addEventListener('change', () => { selection = ''; render(); });
-  $('purevpnServices').addEventListener('change', () => { freshEvidence = null; render(); });
+  $('purevpnRegion').addEventListener('change', () => { updateFilters(); selection = ''; saveFilters(); render(); });
+  $('purevpnCity').addEventListener('change', () => { selection = ''; saveFilters(); render(); });
+  $('purevpnServices').addEventListener('change', () => { freshEvidence = null; saveServices(); render(); });
+  $('purevpnShowAll').addEventListener('click', () => { showAll = !showAll; render(); });
   $('purevpnTestSelected').addEventListener('click', () => runTest('selected'));
   $('purevpnTestFiltered').addEventListener('click', () => runTest('filtered'));
   $('purevpnTestAll').addEventListener('click', () => runTest('all'));
@@ -22980,11 +25064,18 @@ def dispatch(handler):
             return
         data = json.dumps(handler.json_object(handler.read_body(8192)), ensure_ascii=False)
     elif handler.command == 'GET' and route == 'status':
-        profiles = parse_qs(target.query, max_num_fields=2).get('profile', [])
+        query = parse_qs(target.query, max_num_fields=2)
+        profiles = query.get('profile', [])
         if profiles not in (['ai'], ['cn']):
             handler.send_json({'message': '請選擇 AI 或 CN。'}, 400)
             return
         args = profiles
+        jobs = query.get('job_id', [])
+        if jobs:
+            if len(jobs) != 1 or not re.fullmatch(r'[0-9a-f]{32}', jobs[0]):
+                handler.send_json({'message': '背景工作編號不正確。'}, 400)
+                return
+            args.append(jobs[0])
     elif not (handler.command == 'GET' and route == 'catalog' and not target.query):
         handler.send_json({'message': '找不到此資源。'}, 404)
         return
@@ -23531,7 +25622,7 @@ const labels={idle:'尚未執行',login:'等候 PureVPN 登入或收集完成',r
 const frame=document.getElementById('remote'); const line=document.getElementById('state'); let showViewer=false;
 async function read(){const res=await fetch('status',{cache:'no-store'});if(!res.ok)return;const state=await res.json();line.textContent=(labels[state.status]||state.status)+(state.collected_at ? ' · '+state.count+' 個候選 · '+new Date(state.collected_at).toLocaleString():'');
 if(showViewer&&state.status==='login'&&state.viewer){if(frame.hidden){frame.src='novnc/vnc.html?autoconnect=true&resize=scale&path='+encodeURIComponent('/purevpn/websockify');frame.hidden=false;}}else if(!frame.hidden){frame.hidden=true;frame.removeAttribute('src');}}
-for(const btn of document.querySelectorAll('[data-action]'))btn.onclick=async()=>{const action=btn.dataset.action;if(action==='forget'&&!window.confirm('清除本機的 PureVPN 登入工作階段？'))return;
+for(const btn of document.querySelectorAll('[data-action]'))btn.onclick=async()=>{const action=btn.dataset.action;if(action==='forget'&&!window.confirm('清除 PureVPN 登入工作階段？'))return;
 const res=await fetch('actions/'+action,{method:'POST',headers:{'X-PureVPN-Action':'1'}});if(!res.ok){line.textContent=res.status===409?'已有操作進行中。':'無法執行操作。';return;}showViewer=action==='login';await read();};
 new ResizeObserver(()=>parent.postMessage({purevpnPanelHeight:document.querySelector('main').offsetHeight},location.origin)).observe(document.querySelector('main'));
 read();setInterval(read,2000);
@@ -23740,8 +25831,7 @@ class PanelHandler(BaseHTTPRequestHandler):
         if attachment:
             self.send_header('Content-Disposition', 'attachment; filename="purevpn-candidates.json"')
         self.end_headers()
-        if body:
-            self.wfile.write(body)
+        self.wfile.write(body)
 
     def do_GET(self):
         runner = self.server.runner
@@ -23829,20 +25919,111 @@ DNSCOMPLEX_PUREVPN_PUREVPN_SERVER_PY
 # END GENERATED PUREVPN PAYLOAD
 
 render_web_interface() {
+  local management_cidrs management_origin
+  management_cidrs=$(python3 - "$DNSCOMPLEX_WEB_LISTEN" "$DNSCOMPLEX_WEB_PORT" \
+    "$DNSCOMPLEX_WEB_HTTPS_PORT" "$DNSCOMPLEX_WEB_ACCESS_CIDRS" "$DNSCOMPLEX_WEB_TLS_MODE" <<'HTTPS_CONFIG'
+import ipaddress, re, sys
+
+bind, backend, port, allowed, mode = sys.argv[1:]
+address = ipaddress.IPv4Address(bind)
+if (address.is_unspecified or address.is_multicast or mode not in ('managed', 'external')
+        or not all(value.isascii() and value.isdecimal() and 1 <= int(value) <= 65535 for value in (backend, port))
+        or (bind == '127.0.0.1' and int(backend) == int(port))):
+    raise SystemExit('invalid management listener, HTTPS port or proxy mode')
+networks = [ipaddress.ip_network(value, strict=True) for value in re.split(r'[,\s]+', allowed.strip()) if value]
+if any(network.prefixlen == 0 for network in networks):
+    raise SystemExit('management access requires a specific source network')
+print(' '.join(dict.fromkeys(['127.0.0.0/8', '::1/128', f'{address}/32', *map(str, networks)])))
+HTTPS_CONFIG
+  ) || die "invalid HTTPS management configuration"
+  management_origin="https://$DNSCOMPLEX_WEB_LISTEN:$DNSCOMPLEX_WEB_HTTPS_PORT"
+  write_file /etc/dnscomplex/management.Caddyfile <<EOF
+{
+  admin off
+  auto_https disable_redirects
+  skip_install_trust
+}
+
+$management_origin {
+  bind $DNSCOMPLEX_WEB_LISTEN
+  tls internal
+  header {
+    Cache-Control "no-store"
+    Referrer-Policy "no-referrer"
+    X-Content-Type-Options "nosniff"
+  }
+  route {
+    @outside not remote_ip $management_cidrs
+    respond @outside 403
+    reverse_proxy 127.0.0.1:$DNSCOMPLEX_WEB_PORT {
+      header_up X-Forwarded-Proto https
+    }
+  }
+}
+EOF
+  if [[ "$DNSCOMPLEX_WEB_LISTEN" != 127.* && "$DNSCOMPLEX_WEB_PORT" != "$DNSCOMPLEX_WEB_HTTPS_PORT" ]]; then
+    append_file /etc/dnscomplex/management.Caddyfile <<EOF
+
+http://$DNSCOMPLEX_WEB_LISTEN:$DNSCOMPLEX_WEB_PORT {
+  bind $DNSCOMPLEX_WEB_LISTEN
+  route {
+    @outside not remote_ip $management_cidrs
+    respond @outside 403
+    @navigation method GET HEAD
+    redir @navigation $management_origin{uri} 308
+    respond "Use the HTTPS management address." 426
+  }
+}
+EOF
+  fi
+
+  write_file /etc/systemd/system/dnscomplex-web-https.service <<'EOF'
+[Unit]
+Description=dnscomplex private HTTPS management access
+Requires=dnscomplex-web.service
+After=dnscomplex-web.service
+
+[Service]
+Type=notify
+DynamicUser=yes
+StateDirectory=dnscomplex-web-tls
+Environment=HOME=/var/lib/dnscomplex-web-tls
+Environment=XDG_DATA_HOME=/var/lib/dnscomplex-web-tls
+Environment=XDG_CONFIG_HOME=/var/lib/dnscomplex-web-tls
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+LoadCredential=management.Caddyfile:/etc/dnscomplex/management.Caddyfile
+ExecStartPre=/usr/local/libexec/dnscomplex-web-caddy validate --adapter caddyfile --config ${CREDENTIALS_DIRECTORY}/management.Caddyfile
+ExecStart=/usr/local/libexec/dnscomplex-web-caddy run --adapter caddyfile --config ${CREDENTIALS_DIRECTORY}/management.Caddyfile
+Restart=on-failure
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
   write_file /usr/local/lib/dnscomplex-web/app.py <<'PY'
 #!/usr/bin/env python3
 import base64
 import binascii
+from contextlib import closing
 import hashlib
+import hmac
 import html
 import http.client
+import importlib.util
 import ipaddress
 import json
 import os
 import re
+import secrets
 import socket
 import signal
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -23851,6 +26032,9 @@ import threading
 import urllib.parse
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from datetime import datetime, timezone
+from http.client import HTTPConnection
 
 CONFIG = "/etc/dnscomplex/config.env"
 ADGUARD_UPSTREAM = ("127.0.0.1", 3000)
@@ -23859,12 +26043,57 @@ ADGUARD_WRITE_METHODS = ("POST", "PUT", "PATCH", "DELETE")
 DNSCOMPLEX = "/usr/local/sbin/dnscomplex"
 REDACTOR = "/usr/local/lib/dnscomplex-redact/redact.py"
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "dnscomplex-config"))
-from candidate import ALLOWED_KEYS, parse_env_file
+from candidate import ALLOWED_KEYS, load_effective_config, parse_env_file
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "dnscomplex-metrics"))
+try:
+    import exporter as metrics_exporter
+except ImportError:
+    metrics_exporter = None
 sys.path.insert(0, "/opt/dnscomplex-purevpn-selector")
 try:
     import purevpn_web
 except ImportError:
     purevpn_web = None
+
+identity_source = Path(__file__).with_name('web_identity.py')
+web_identity = None
+if identity_source.is_file():
+    identity_spec = importlib.util.spec_from_file_location('dnscomplex_web_identity', identity_source)
+    web_identity = importlib.util.module_from_spec(identity_spec)
+    identity_spec.loader.exec_module(web_identity)
+
+IDENTITY_DB = Path('/var/lib/dnscomplex-web/identity/identity.sqlite3')
+IDENTITY_LOCK = threading.Lock()
+_identity = None
+
+def identity_store():
+    global _identity
+    if web_identity is None:
+        return None
+    with IDENTITY_LOCK:
+        if _identity is None:
+            _identity = web_identity.IdentityStore(IDENTITY_DB)
+        return _identity
+
+gateway_source = Path(__file__).with_name('gateway_registry.py')
+gateway_registry_module = None
+if gateway_source.is_file():
+    gateway_spec = importlib.util.spec_from_file_location('dnscomplex_gateway_registry', gateway_source)
+    gateway_registry_module = importlib.util.module_from_spec(gateway_spec)
+    gateway_spec.loader.exec_module(gateway_registry_module)
+
+GATEWAY_DB = Path('/var/lib/dnscomplex-web/gateways/gateways.sqlite3')
+GATEWAY_LOCK = threading.Lock()
+_gateways = None
+
+def gateway_store():
+    global _gateways
+    if gateway_registry_module is None:
+        raise ValueError('gateway registry not installed')
+    with GATEWAY_LOCK:
+        if _gateways is None:
+            _gateways = gateway_registry_module.GatewayRegistry(GATEWAY_DB)
+        return _gateways
 
 SERVICES = [
     "sing-box.service",
@@ -23919,6 +26148,9 @@ CONFIG_KEYS = [
     "CN_XRAY_OUTBOUND_JSON",
     "DNSCOMPLEX_WEB_LISTEN",
     "DNSCOMPLEX_WEB_PORT",
+    "DNSCOMPLEX_WEB_HTTPS_PORT",
+    "DNSCOMPLEX_WEB_TLS_MODE",
+    "DNSCOMPLEX_WEB_ACCESS_CIDRS",
     "DNSCOMPLEX_METRICS_LISTEN",
     "DNSCOMPLEX_METRICS_PORT",
     "DNSCOMPLEX_UPDATE_TIME",
@@ -24020,6 +26252,20 @@ HTML = r"""<!doctype html>
     .form-hint { color:var(--muted); font-size:12px; line-height:1.45; }
     .output-note { margin-top:10px; color:var(--muted); font-size:12px; }
     .config-advanced summary { cursor:pointer; color:var(--accent); font-weight:700; margin-bottom:10px; }
+    :focus-visible { outline:3px solid #2563eb; outline-offset:2px; }
+    .egress-ipsec-fields, .egress-xray-fields { display:none; }
+    .egress-ipsec-fields.active, .egress-xray-fields.active { display:block; }
+    @media (max-width: 520px) {
+      body { padding:0 10px 18px; }
+      header { padding:10px 0; }
+      main { padding-top:10px; }
+      .nav-group { gap:6px; }
+      .tabs button { flex:1 1 auto; }
+      .row { align-items:stretch; }
+      .row > * { min-width:0; max-width:100%; }
+      .grid, .task-grid, .profile-grid, .summary-grid { grid-template-columns:minmax(0,1fr); }
+      input, select, textarea { max-width:100%; }
+    }
     @media (max-width: 760px) {
       header { position:static; display:grid; }
       nav { justify-content:flex-start; }
@@ -24034,32 +26280,38 @@ HTML = r"""<!doctype html>
     <nav class="tabs">
       <div class="nav-group"><span class="nav-label">日常</span><button data-tab="overview" aria-selected="true">總覽</button><button data-tab="daily-test">上網測試</button><button data-tab="connections">活躍連線</button><button data-tab="traffic">流量趨勢</button></div>
       <div class="nav-group"><span class="nav-label">設定</span><button data-tab="dns">DNS 去廣告</button><button data-tab="adguard">AdGuard</button><button data-tab="split">AI/CN 分流</button><button data-tab="config">常用設定</button><button data-tab="wizard">精靈</button></div>
-      <div class="nav-group"><span class="nav-label">進階</span><button data-tab="services">服務狀態</button><button data-tab="update">更新</button><button data-tab="diagnostics">診斷</button><button data-tab="maintenance">進階維護</button></div>
+      <div class="nav-group"><span class="nav-label">進階</span><button data-tab="services">服務狀態</button><button data-tab="update">更新</button><button data-tab="diagnostics">診斷</button><button data-tab="maintenance">進階維護</button><button data-tab="fleet">多閘道</button></div>
     </nav>
   </header>
   <main>
+    <div class="row" style="justify-content:space-between"><span id="signedInAs" class="muted"></span><button onclick="signOut()">登出</button></div>
     <div id="overview" class="view active">
       <section>
         <div class="section-head"><h2>而家是否正常</h2><button onclick="refreshAll()">刷新</button></div>
+        <p id="summaryState" class="muted" role="status" aria-live="polite">正在讀取健康資料…</p>
         <div id="summaryCards" class="summary-grid"></div>
       </section>
       <section>
-        <div class="section-head"><h2>需要處理</h2><button onclick="runAction('doctor')">執行 Doctor</button></div>
+        <div class="section-head"><h2>需要處理</h2><button onclick="runAction('doctor', 'doctorOutput')">執行 Doctor</button></div>
         <div id="warningList" class="warning-list"></div>
+        <pre id="doctorOutput" role="status" aria-live="polite"></pre>
       </section>
       <section>
         <div class="section-head"><h2>營運健康中心</h2><button onclick="loadOpsHealth()">刷新</button></div>
-        <div id="opsHealth" class="warning-list"></div>
+        <div id="opsHealth" class="warning-list" role="status" aria-live="polite">正在讀取健康檢查…</div>
         <div class="row" style="margin-top:12px">
-          <button onclick="runSmokeSoak()">執行 1 分鐘 smoke soak</button>
           <button onclick="loadSoakStatus()">查看最近 soak summary</button>
         </div>
         <pre id="soakSummary"></pre>
       </section>
       <section>
+        <div class="section-head"><h2>告警與事故證據</h2><button onclick="loadTimeline()">讀取時間軸</button></div>
+        <pre id="timelineOutput" role="status" aria-live="polite"></pre>
+      </section>
+      <section>
         <h2>我想做...</h2>
         <div id="taskGrid" class="task-grid">
-          <button class="task-card" onclick="openTab('daily-test')"><b>測試手機上網</b><span>檢查 DNS、AI/CN、IPv6 同常見網站。</span></button>
+          <button class="task-card" aria-label="前往上網測試" onclick="openTab('daily-test')"><b>測試手機上網</b><span>檢查 DNS、AI/CN、IPv6 同常見網站。</span></button>
           <button class="task-card" onclick="openTab('split')"><b>設定 AI / CN 出口</b><span>切換 IPsec 或 Xray，測試後先套用。</span></button>
           <button class="task-card" onclick="openTab('split')"><b>新增要分流的網站</b><span>加入 AI/CN domain 或 geosite/SRS。</span></button>
           <button class="task-card" onclick="openTab('config')"><b>修改 SOCKS / IPsec</b><span>管理接入地址、端口及帳密。</span></button>
@@ -24084,20 +26336,24 @@ HTML = r"""<!doctype html>
           <button class="task-card" onclick="traceDomainValue('youtube.com')"><b>Trace YouTube</b><span>檢查 default / IPv6 路徑。</span></button>
         </div>
         <div class="row" style="margin-top:12px">
-          <input id="quickTraceDomain" placeholder="輸入 domain，例如 claude.ai">
+          <label for="quickTraceDomain">Trace domain</label>
+          <input id="quickTraceDomain" placeholder="例如 claude.ai">
           <button onclick="traceDomainValue(quickTraceDomain.value)">Trace domain</button>
         </div>
+        <pre id="dailyTraceOutput" role="status" aria-live="polite"></pre>
       </section>
       <section><h2>測試輸出</h2><pre id="dailyOutput"></pre></section>
     </div>
     <div id="traffic" class="view">
       <section>
         <div class="row" style="justify-content:space-between"><h2>趨勢</h2><button onclick="loadMetrics()">刷新</button></div>
+        <p id="metricsMeta" class="muted" role="status" aria-live="polite">來源：metrics.sqlite3 歷史樣本；時間採用每筆 ts；缺測資料保留空白。</p>
         <div class="grid">
-          <canvas id="conntrackChart" height="160"></canvas>
-          <canvas id="latencyChart" height="160"></canvas>
-          <canvas id="profileChart" height="160"></canvas>
-          <canvas id="ipsecChart" height="160"></canvas>
+          <canvas id="conntrackChart" height="180" aria-label="Conntrack 使用率趨勢（百分比）"></canvas>
+          <canvas id="latencyChart" height="180" aria-label="DNS p95 延遲趨勢（毫秒）"></canvas>
+          <canvas id="profileAiChart" height="180" aria-label="AI 活躍連線數趨勢"></canvas>
+          <canvas id="profileCnChart" height="180" aria-label="CN 活躍連線數趨勢"></canvas>
+          <canvas id="profileDefaultChart" height="180" aria-label="Default 活躍連線數趨勢"></canvas>
         </div>
       </section>
       <section><div class="row" style="justify-content:space-between"><h2>流量與 nft counters</h2><button onclick="loadTraffic()">刷新</button></div><pre id="trafficText"></pre></section>
@@ -24105,6 +26361,12 @@ HTML = r"""<!doctype html>
     <div id="connections" class="view">
       <section>
         <div class="row" style="justify-content:space-between"><h2>活躍連線</h2><button onclick="loadConnections()">刷新</button></div>
+        <div class="row" aria-label="連線篩選">
+          <div class="field"><label for="connectionProfileFilter">出口篩選</label><select id="connectionProfileFilter" onchange="renderConnections()"><option value="">全部</option><option value="ai">AI</option><option value="cn">CN</option><option value="default">Default</option><option value="unknown">未知</option></select></div>
+          <div class="field"><label for="connectionSearch">搜尋連線</label><input id="connectionSearch" type="search" placeholder="Client、domain、目的地" oninput="renderConnections()"></div>
+          <button onclick="loadConnections()">刷新清單</button>
+        </div>
+        <p id="connectionsMeta" class="muted" role="status" aria-live="polite">正在讀取連線資料…</p>
         <div id="connectionsTable"></div>
         <p class="muted">Domain 由 AdGuard DNS 查詢紀錄對應目的 IP；直接連 IP、外部 DoH、或不經 200VM 的流量會標示為 unknown/bypass。</p>
       </section>
@@ -24120,6 +26382,7 @@ HTML = r"""<!doctype html>
       <section>
         <div class="section-head"><h2>DNS 去廣告</h2><button onclick="runAction('test-dns')">測試 DNS</button></div>
         <div id="dnsSummary" class="summary-grid"></div>
+        <pre id="dnsOutput" role="status" aria-live="polite"></pre>
       </section>
       <section>
         <h2>常用操作</h2>
@@ -24141,17 +26404,25 @@ HTML = r"""<!doctype html>
         <div class="grid">
           <div>
             <h2>AI</h2>
-            <div class="field"><label>出口模式</label><select id="aiEgressMode"><option value="ipsec">IPsec</option><option value="xray">Xray</option></select></div>
-            <div class="field"><label>Xray URI</label><textarea id="aiXrayUri" placeholder="vless:// / vmess:// / trojan:// / ss://"></textarea></div>
-            <div class="field"><label>Raw Xray outbound JSON</label><textarea id="aiXrayJson" placeholder='{"protocol":"vless",...}'></textarea></div>
-            <div class="row"><button onclick="testEgress('ai')">AI 候選設定語法檢查</button><button class="primary" onclick="applyEgress('ai')">套用 AI 出口</button></div>
+            <div class="field"><label for="aiEgressMode">出口模式</label><select id="aiEgressMode" onchange="syncEgressModeFields('ai')"><option value="ipsec">IPsec</option><option value="xray">Xray</option></select></div>
+            <div id="aiIpsecFields" class="egress-ipsec-fields"><p class="form-hint">IPsec 帳密在「常用設定」設定；目前模式不使用 Xray 候選欄位。</p><button type="button" onclick="openTab('config')">前往 IPsec 帳密</button></div>
+            <div id="aiXrayFields" class="egress-xray-fields">
+            <div class="row"><button onclick="testEgress('ai')">AI 候選設定語法檢查</button></div>
+            <div class="field"><label for="aiXrayUri">Xray URI</label><textarea id="aiXrayUri" placeholder="vless:// / vmess:// / trojan:// / ss://"></textarea></div>
+            <div class="field"><label for="aiXrayJson">Raw Xray outbound JSON</label><textarea id="aiXrayJson" placeholder='{"protocol":"vless",...}'></textarea></div>
+            </div>
+            <div class="row"><button class="primary" onclick="applyEgress('ai')">套用 AI 出口</button></div>
           </div>
           <div>
             <h2>CN</h2>
-            <div class="field"><label>出口模式</label><select id="cnEgressMode"><option value="ipsec">IPsec</option><option value="xray">Xray</option></select></div>
-            <div class="field"><label>Xray URI</label><textarea id="cnXrayUri" placeholder="vless:// / vmess:// / trojan:// / ss://"></textarea></div>
-            <div class="field"><label>Raw Xray outbound JSON</label><textarea id="cnXrayJson" placeholder='{"protocol":"trojan",...}'></textarea></div>
-            <div class="row"><button onclick="testEgress('cn')">CN 候選設定語法檢查</button><button class="primary" onclick="applyEgress('cn')">套用 CN 出口</button></div>
+            <div class="field"><label for="cnEgressMode">出口模式</label><select id="cnEgressMode" onchange="syncEgressModeFields('cn')"><option value="ipsec">IPsec</option><option value="xray">Xray</option></select></div>
+            <div id="cnIpsecFields" class="egress-ipsec-fields"><p class="form-hint">IPsec 帳密在「常用設定」設定；目前模式不使用 Xray 候選欄位。</p><button type="button" onclick="openTab('config')">前往 IPsec 帳密</button></div>
+            <div id="cnXrayFields" class="egress-xray-fields">
+            <div class="row"><button onclick="testEgress('cn')">CN 候選設定語法檢查</button></div>
+            <div class="field"><label for="cnXrayUri">Xray URI</label><textarea id="cnXrayUri" placeholder="vless:// / vmess:// / trojan:// / ss://"></textarea></div>
+            <div class="field"><label for="cnXrayJson">Raw Xray outbound JSON</label><textarea id="cnXrayJson" placeholder='{"protocol":"trojan",...}'></textarea></div>
+            </div>
+            <div class="row"><button class="primary" onclick="applyEgress('cn')">套用 CN 出口</button></div>
           </div>
         </div>
       </section>
@@ -24167,11 +26438,14 @@ HTML = r"""<!doctype html>
           </ul>
         </div>
         <div class="grid">
-          <div class="field"><label>分類</label><select id="domainProfile"><option value="ai">AI</option><option value="cn">CN</option></select></div>
-          <div class="field"><label>SRS source / geosite / domain</label><textarea id="domainValue" placeholder="例如 meta.ai 或 example.com；可逐行批量貼上"></textarea><div class="form-hint">Meta AI 用 meta.ai；如果見到 AI 內建來源有 meta，建議移除。</div></div>
+          <div class="field"><label for="domainProfile">分類</label><select id="domainProfile"><option value="ai">AI</option><option value="cn">CN</option></select></div>
+          <div class="field"><label for="domainKind">項目類型</label><select id="domainKind"><option value="mixed">域名與 geosite</option><option value="domain">只限域名</option><option value="source">只限 geosite 來源</option></select></div>
+          <div class="field"><label for="domainValue">SRS source / geosite / domain</label><textarea id="domainValue" placeholder="例如 meta.ai 或 example.com；可逐行批量貼上"></textarea><div class="form-hint">Meta AI 用 meta.ai；如果見到 AI 內建來源有 meta，建議移除。</div></div>
         </div>
         <div class="row"><button class="primary" onclick="rulesDomain('add')">新增</button><button class="danger" onclick="rulesDomain('remove')">移除</button><button onclick="rulesRebuild()">只重建並套用 SRS</button><button onclick="traceDomainValue(domainValue.value.split(/\\s+/)[0])">Trace 生效路徑</button></div>
-        <div class="output-note">操作結果會顯示在下方；成功後會自動刷新「目前清單」。</div>
+        <pre id="splitTraceOutput" role="status" aria-live="polite"></pre>
+        <div class="row"><button id="applyRulePreviewButton" class="primary" onclick="applyRulePreview()" disabled>套用已預覽的清單</button></div>
+        <div class="output-note">先預覽新增或移除，再確認套用。修改輸入後請重新預覽。</div>
       </section>
       <section><h2>目前清單</h2><div id="domainsStructured" class="domain-sections"></div><details style="margin-top:12px"><summary>查看原始檔案內容</summary><pre id="domainsText"></pre></details></section>
       <section><h2>操作結果</h2><pre id="splitOutput"></pre></section>
@@ -24179,10 +26453,22 @@ HTML = r"""<!doctype html>
     <div id="config" class="view">
       <section>
         <div class="section-head"><h2>常用設定</h2><button class="primary" onclick="saveConfig()">儲存進階 config 並修正設定</button></div>
+        <pre id="configOutput" role="status" aria-live="polite"></pre>
         <div class="help-card">
           <h3>常用設定只放日常會改的項目</h3>
           <p>一般只需要改 SOCKS、IPsec 帳密、自動更新時間。完整 config.env 放在下方「進階原始 config」，未清楚用途前不要改。</p>
         </div>
+      </section>
+      <section>
+        <div class="section-head"><h2>帳號與稽核</h2><button onclick="loadIdentityPanel()">讀取帳號</button><button onclick="loadAudit()">查看稽核</button></div>
+        <div class="grid">
+          <div class="field"><label for="identityUser">用戶名稱</label><input id="identityUser" autocomplete="off"></div>
+          <div class="field"><label for="identityPass">密碼</label><input id="identityPass" type="password" autocomplete="new-password"></div>
+          <div class="field"><label for="identityRole">角色</label><select id="identityRole"><option value="viewer">唯讀</option><option value="operator">操作員</option><option value="admin">管理員</option></select></div>
+          <div class="field"><label for="identityProfiles">操作員分流</label><select id="identityProfiles" multiple><option value="ai">AI</option><option value="cn">CN</option><option value="default">Default</option></select></div>
+        </div>
+        <div class="row"><button onclick="saveIdentity('create')">建立帳號</button><button onclick="saveIdentity('update')">更新帳號</button><button class="danger" onclick="saveIdentity('delete')">移除帳號</button></div>
+        <pre id="identityOutput" role="status" aria-live="polite"></pre>
       </section>
       <section>
         <div class="grid">
@@ -24197,8 +26483,8 @@ HTML = r"""<!doctype html>
             <h2>IPsec 帳密</h2>
             <p class="muted">只影響使用 IPsec 出口模式的 AI/CN profile。</p>
             <div class="field"><label>分類</label><select id="ipsecProfile"><option value="ai">AI</option><option value="cn">CN</option></select></div>
-            <div class="field"><label>Username</label><input id="ipsecUser"></div>
-            <div class="field"><label>Password</label><input id="ipsecPass" type="password"></div>
+            <div class="field"><label for="ipsecUser">Username</label><input id="ipsecUser"></div>
+            <div class="field"><label for="ipsecPass">Password</label><input id="ipsecPass" type="password"></div>
             <button onclick="setIpsec()">更新 IPsec</button>
           </div>
           <div>
@@ -24210,7 +26496,7 @@ HTML = r"""<!doctype html>
           <div>
             <h2>管理界面帳號密碼</h2>
             <p class="muted">用戶名固定為 admin；修改後下一次操作需要重新登入。</p>
-            <div class="field"><label>新密碼</label><input id="webPassword" type="password" autocomplete="new-password"></div>
+            <div class="field"><label for="webPassword">新密碼</label><input id="webPassword" type="password" autocomplete="new-password"></div>
             <button onclick="setWebPassword()">更新管理密碼</button>
           </div>
           <div>
@@ -24228,10 +26514,10 @@ HTML = r"""<!doctype html>
           </div>
         </div>
       </section>
-      <section><h2>操作結果</h2><pre id="configOutput"></pre></section>
       <section class="config-advanced">
         <details>
           <summary>進階原始 config.env</summary>
+          <div class="row"><button onclick="discardAdvancedDraft()">捨棄未儲存的進階欄位</button></div>
           <div id="configGroups" class="config-groups"></div>
         </details>
       </section>
@@ -24250,8 +26536,8 @@ HTML = r"""<!doctype html>
           <h3>用途</h3>
           <p>精靈會先驗證，不會直接覆蓋 production。新安裝或想整理 config 時，先貼上 config.env，按「驗證」，通過後才按「套用」。</p>
         </div>
-        <div class="field"><label>config.env</label><textarea id="wizardConfig" placeholder="貼上 config.env，或按載入 schema 參考欄位"></textarea></div>
-        <div class="row"><button onclick="validateWizard()">驗證</button><button class="primary" onclick="applyWizard()">套用</button></div>
+        <div class="field"><label for="wizardConfig">config.env</label><textarea id="wizardConfig" placeholder="貼上 config.env，或按載入 schema 參考欄位"></textarea></div>
+        <div class="row"><button onclick="validateWizard()">驗證</button><button id="applyWizardButton" class="primary" onclick="applyWizard()" disabled>套用</button></div>
         <pre id="wizardOutput"></pre>
       </section>
     </div>
@@ -24268,15 +26554,21 @@ HTML = r"""<!doctype html>
     </div>
     <div id="diagnostics" class="view">
       <section>
-        <h2>已消㾗診斷工單 / Support Bundle</h2>
+        <h2>遮罩後的診斷包</h2>
         <div class="grid">
-          <div class="field"><label>Log 範圍</label><select id="bundleLogs"><option value="standard">standard</option><option value="minimal">minimal</option><option value="full">full</option></select></div>
+          <div class="field"><label for="bundleLogs">日誌範圍</label><select id="bundleLogs"><option value="minimal">基本診斷</option><option value="standard">基本診斷及最近日誌</option><option value="full">完整支援資料</option></select></div>
         </div>
-        <div class="row"><button class="primary" onclick="supportBundle()">生成診斷包</button></div>
-        <pre id="diagnosticsOutput"></pre>
+        <p class="form-hint">診斷包包含設定、服務狀態及路由證據的遮罩副本。擴大範圍會加入服務日誌。</p>
+        <div class="row"><button class="primary" onclick="supportBundle()">生成診斷包</button><a id="bundleDownload" hidden>下載診斷包（24 小時內）</a></div>
+        <pre id="diagnosticsOutput" role="status" aria-live="polite"></pre>
       </section>
     </div>
     <div id="maintenance" class="view">
+      <section>
+        <div class="section-head"><h2>操作紀錄</h2><button onclick="loadOperationHistory()">刷新紀錄</button></div>
+        <button onclick="resumePendingOperation()">查詢上次提交</button>
+        <pre id="operationHistory" role="status" aria-live="polite"></pre>
+      </section>
       <section>
         <h2>維護動作</h2>
         <div class="row">
@@ -24290,40 +26582,85 @@ HTML = r"""<!doctype html>
           <button onclick="runAction('update-geosite')">更新域名／geosite／SRS</button>
           <button onclick="runAction('mss-calibrate')">MSS 校準</button>
           <button onclick="runAction('backup')">備份</button>
+          <button onclick="runSmokeSoak()">執行 1 分鐘壓測</button>
         </div>
+        <p class="form-hint">壓測參數為 50 clients、20 DNS QPS，覆蓋 AI、CN 及 default。結果顯示於營運健康中心。</p>
         <div class="row" style="margin-top:12px">
-          <input id="traceDomain" placeholder="trace-domain，例如 chatgpt.com">
+          <label for="traceDomain">Trace domain</label>
+          <input id="traceDomain" placeholder="例如 chatgpt.com">
           <button onclick="traceDomainAction()">Trace domain</button>
         </div>
+        <pre id="maintenanceTraceOutput" role="status" aria-live="polite"></pre>
       </section>
       <section><h2>輸出</h2><pre id="output"></pre></section>
+    </div>
+    <div id="fleet" class="view">
+      <section>
+        <div class="section-head"><h2>多閘道</h2><button onclick="loadGateways()">刷新</button></div>
+        <div class="grid">
+          <div class="field"><label for="gatewaySite">站點</label><input id="gatewaySite"></div>
+          <div class="field"><label for="gatewayName">閘道</label><input id="gatewayName"></div>
+          <div class="field"><label for="gatewayRole">角色</label><select id="gatewayRole"><option value="standalone">單機</option><option value="primary">主機</option><option value="standby">備機</option><option value="edge">邊緣閘道</option><option value="unknown">未知</option></select></div>
+        </div>
+        <div class="row" id="gatewayAdminActions"><button onclick="saveGateway('configure')">登記閘道</button><button onclick="saveGateway('enroll')">核發單次顯示憑證</button></div>
+        <pre id="gatewayActionOutput" role="status" aria-live="polite"></pre>
+        <pre id="gatewayOutput" role="status" aria-live="polite"></pre>
+      </section>
     </div>
   </main>
 <script>
 const configKeys = CONFIG_KEYS_PLACEHOLDER;
-function openTab(tab) {
-  document.querySelectorAll('.tabs button').forEach(b => b.setAttribute('aria-selected','false'));
-  document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
-  const btn = document.querySelector(`.tabs button[data-tab="${tab}"]`);
-  if (btn) btn.setAttribute('aria-selected','true');
+let currentTab = 'overview';
+function openTab(tab, updateUrl=true, load=true) {
   const view = document.getElementById(tab);
-  if (view) view.classList.add('active');
+  if (!view || !view.classList.contains('view')) return;
+  const changed = currentTab !== tab;
+  currentTab = tab;
+  document.querySelectorAll('.tabs button').forEach(b => {
+    const selected = b.dataset.tab === tab;
+    b.setAttribute('aria-selected', selected ? 'true' : 'false');
+    b.tabIndex = selected ? 0 : -1;
+  });
+  document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
+  view.classList.add('active');
+  if (updateUrl && location.hash !== '#' + tab) history.pushState(null, '', '#' + tab);
+  if (changed && load) refreshAll();
   if (tab === 'adguard') {
     const frame = document.getElementById('adguardFrame');
-    if (!frame.hasAttribute('src')) frame.src = frame.dataset.src;
+    if (frame && !frame.hasAttribute('src')) frame.src = frame.dataset.src;
   }
 }
 document.querySelectorAll('.tabs button').forEach(btn => btn.addEventListener('click', () => {
   openTab(btn.dataset.tab);
 }));
+document.querySelectorAll('.tabs button').forEach((btn, index, all) => btn.addEventListener('keydown', event => {
+  if (!['ArrowRight', 'ArrowLeft', 'Home', 'End'].includes(event.key)) return;
+  event.preventDefault();
+  const next = event.key === 'Home' ? 0 : event.key === 'End' ? all.length - 1
+    : (index + (event.key === 'ArrowRight' ? 1 : -1) + all.length) % all.length;
+  all[next].focus();
+  openTab(all[next].dataset.tab);
+}));
+window.addEventListener('hashchange', () => openTab(location.hash.slice(1) || 'overview', false));
+window.addEventListener('popstate', () => openTab(location.hash.slice(1) || 'overview', false));
+if (location.hash) openTab(location.hash.slice(1), false, false);
 let uiOperationBusy = false;
 const dirtyFields = new Set();
 const fieldRevisions = new Map();
+const configEditBaselines = new Map();
 function markDirty(event) {
   if (event.target && event.target.id) {
     const id = event.target.id;
+    if (id.startsWith('cfg_') && !dirtyFields.has(id)) {
+      configEditBaselines.set(id, {value:configBaseline[id.slice(4)], etag:configEtag});
+    }
     dirtyFields.add(id);
     fieldRevisions.set(id, (fieldRevisions.get(id) || 0) + 1);
+    if (id === 'wizardConfig' && wizardValidatedValue !== null && event.target.value !== wizardValidatedValue) {
+      wizardValidatedValue = null;
+      syncWizardButton();
+      writeOutput('wizardOutput', '設定已變更，請重新驗證。');
+    }
   }
 }
 document.addEventListener('input', markDirty);
@@ -24336,9 +26673,34 @@ function retainedOperationId() {
   const id = localStorage.getItem('dnscomplexOperation');
   return id && /^[a-f0-9]{32}$/.test(id) ? id : null;
 }
+let configEtag = null;
+let configBaseline = {};
+const durablePaths = new Set(['/api/config','/api/wizard/apply','/api/update/run','/api/egress/apply','/api/rules/domain','/api/rules/geosite','/api/rules/rebuild']);
+const durableActions = new Set(['fix','update-geosite','mss-calibrate','set-egress','set-socks','set-ipsec','set-web-password','set-local-host','set-update-time','add-domain','remove-domain']);
+
+function clearPendingOperation() {
+  localStorage.removeItem('dnscomplexOperation');
+  localStorage.removeItem('dnscomplexOperationStarted');
+}
+
 async function api(path, opts={}) {
-  const res = await fetch(path, Object.assign({headers:{'content-type':'application/json'}}, opts));
-  if (!res.ok) throw new Error(await res.text());
+  const headers = {'content-type':'application/json', ...opts.headers};
+  const durable = opts.method === 'POST' && (durablePaths.has(path) ||
+    (path === '/api/action' && durableActions.has(JSON.parse(opts.body || '{}').action)));
+  if (durable) {
+    const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
+    headers['Idempotency-Key'] = id;
+    localStorage.setItem('dnscomplexOperation', id);
+    localStorage.setItem('dnscomplexOperationStarted', String(Date.now()));
+  }
+  const res = await fetch(path, {...opts, headers});
+  if (!res.ok) {
+    if (durable && [400, 401, 403, 409, 412, 413].includes(res.status)) clearPendingOperation();
+    const error = new Error(await res.text());
+    error.status = res.status;
+    throw error;
+  }
+  if (path === '/api/config' && opts.method !== 'POST') configEtag = res.headers?.get('ETag') || null;
   const data = await res.json();
   if (res.status === 202 && data.operation_id) {
     localStorage.setItem('dnscomplexOperation', data.operation_id);
@@ -24347,21 +26709,34 @@ async function api(path, opts={}) {
   return data;
 }
 async function pollOperation(id) {
-  for (;;) {
-    const res = await fetch('/api/operations/' + encodeURIComponent(id));
-    if (!res.ok) {
-      const error = new Error(res.status === 401
-        ? '請重新登入，再重新載入此頁以查詢同一操作：' + id + '；請勿重送變更。'
-        : '操作狀態暫不可用；重新連線將查詢同一操作：' + id + '；請勿重送變更。');
-      error.operationPending = true;
-      throw error;
+  let configOperation = false;
+  try {
+    for (;;) {
+      const res = await fetch('/api/operations/' + encodeURIComponent(id));
+      if (!res.ok) {
+        const started = Number(localStorage.getItem('dnscomplexOperationStarted'));
+        if (res.status === 404 && started > 0 && Date.now() - started >= 40000) {
+          clearPendingOperation();
+          return {ok: false, output: '查無已接收的操作。請核對設定後再提交。'};
+        }
+        const error = new Error(res.status === 401
+          ? '請重新登入，再重新載入此頁以查詢同一操作：' + id + '；請勿重送變更。'
+          : '操作狀態暫不可用；重新連線將查詢同一操作：' + id + '；請勿重送變更。');
+        error.operationPending = true;
+        throw error;
+      }
+      const data = await res.json();
+      if (data.action === 'config') configOperation = true;
+      if (configOperation) writeOutput('configOutput', data);
+      if (data.ok !== null) {
+        clearPendingOperation();
+        return Object.assign({output:data.message},data);
+      }
+      await new Promise(resolve => setTimeout(resolve, 1000));
     }
-    const data = await res.json();
-    if (data.ok !== null) {
-      localStorage.removeItem('dnscomplexOperation');
-      return Object.assign({output:data.message},data);
-    }
-    await new Promise(resolve => setTimeout(resolve, 1000));
+  } catch (err) {
+    if (configOperation) writeOutput('configOutput', '操作結果待確認：\\n' + (err?.message || String(err)));
+    throw err;
   }
 }
 
@@ -24376,6 +26751,8 @@ function outputText(data) {
   else if (data?.phase === 'recovery-required' || data?.phase === 'recovering' || data?.phase === 'rolling-back') state = '處理中：正在恢復，尚未確認完成。';
   else if (data?.phase === 'rolled-back') state = '失敗已回復。';
   else if (data?.phase === 'committed') state = data.error_code === 'MONITORING_WARNING' ? '已提交，但監控修復有警告；未宣稱網絡健康。' : '已提交。';
+  else if (data?.phase === 'applying') state = '處理中：正在套用設定。';
+  else if (data?.phase === 'preparing' || data?.phase === 'prepared') state = '處理中：正在驗證設定及準備回復資料。';
   else if (data?.ok === null) state = '處理中：尚未確認結果。';
   else if (data?.ok === false) state = '操作失敗；回復狀態請查看結果。';
   else if (data?.ok === true) state = data.check === 'candidate-syntax' ? '候選設定語法檢查通過；未驗證遠端連線。' : '檢查／操作已完成。';
@@ -24383,10 +26760,14 @@ function outputText(data) {
 }
 function writeOutput(target, data) {
   const node = typeof target === 'string' ? document.getElementById(target) : target;
-  if (node) node.textContent = outputText(data);
+  if (node) {
+    const text = outputText(data);
+    if (node.textContent !== text) node.textContent = text;
+  }
 }
 function activeOutputTarget() {
   if (document.getElementById('daily-test')?.classList.contains('active')) return 'dailyOutput';
+  if (document.getElementById('dns')?.classList.contains('active')) return 'dnsOutput';
   if (document.getElementById('split')?.classList.contains('active')) return 'splitOutput';
   if (document.getElementById('config')?.classList.contains('active')) return 'configOutput';
   if (document.getElementById('wizard')?.classList.contains('active')) return 'wizardOutput';
@@ -24413,14 +26794,18 @@ async function runWithOutput(target, task, resume=false, submittedFields=[]) {
     return [id, field?.value, fieldRevisions.get(id) || 0];
   });
   uiOperationBusy = true;
-  const buttons = Array.from(document.querySelectorAll('button')).map(button => [button, button.disabled]);
+  const buttons = Array.from(document.querySelectorAll('button')).filter(button => !button.dataset?.tab)
+    .map(button => [button, button.disabled]);
   buttons.forEach(([button]) => { button.disabled = true; });
   writeOutput(target, '處理中...');
   try {
     const data = await task();
     if (data.ok === true) {
       submitted.forEach(([id, value, revision]) => {
-        if ((fieldRevisions.get(id) || 0) === revision && document.getElementById(id)?.value === value) dirtyFields.delete(id);
+        if ((fieldRevisions.get(id) || 0) === revision && document.getElementById(id)?.value === value) {
+          dirtyFields.delete(id);
+          configEditBaselines.delete(id);
+        }
       });
     }
     writeOutput(target, data);
@@ -24433,6 +26818,7 @@ async function runWithOutput(target, task, resume=false, submittedFields=[]) {
   } finally {
     buttons.forEach(([button, disabled]) => { button.disabled = disabled; });
     uiOperationBusy = false;
+    syncWizardButton();
   }
 }
 
@@ -24443,7 +26829,7 @@ function badgeClass(state) {
 }
 function renderSummaryCards(cards) {
   const host = document.getElementById('summaryCards');
-  host.innerHTML = (cards || []).map(card => `<div class="summary-card ${badgeClass(card.state)}"><small>${card.label}</small><strong>${card.value}</strong><small>${card.detail || ''}</small></div>`).join('');
+  host.innerHTML = (cards || []).map(card => `<div class="summary-card ${badgeClass(card.state)}"><small>${escapeHtml(card.label)}</small><strong>${escapeHtml(card.value)}</strong><small>${escapeHtml(card.detail)}</small></div>`).join('');
 }
 function renderWarnings(warnings) {
   const host = document.getElementById('warningList');
@@ -24456,17 +26842,25 @@ function renderWarnings(warnings) {
 function renderOpsHealth(data) {
   const host = document.getElementById('opsHealth');
   if (!host) return;
-  const checks = data.checks || [];
+  const checks = Array.isArray(data.checks) ? data.checks : [];
   const failed = checks.filter(c => c.status !== 'ok').slice(0, 8);
   if (!failed.length) {
-    host.innerHTML = `<div class="summary-card ok"><small>Health</small><strong>${escapeHtml(data.status || 'healthy')}</strong><small>所有核心檢查暫時正常。</small></div>`;
+    if (data.status === 'healthy' && checks.length) {
+      host.innerHTML = '<div class="summary-card ok"><small>營運健康</small><strong>正常</strong><small>所有核心檢查暫時正常。</small></div>';
+    } else {
+      const status = data.status === 'unhealthy' ? '異常' : data.status === 'degraded' ? '需檢查' : '未知';
+      host.innerHTML = `<div class="summary-card ${data.status === 'unhealthy' ? 'bad' : 'warn'}"><small>營運健康</small><strong>${status}</strong><small>健康資料不足，請稍後刷新。</small></div>`;
+    }
     return;
   }
   host.innerHTML = failed.map(c => `<div class="warning-item"><b>${escapeHtml(c.name)}</b> <span class="badge ${badgeClass(c.status === 'fail' ? 'bad' : 'warn')}">${escapeHtml(c.status)}</span><br><span>${escapeHtml(c.detail || '')}</span><br><small><b>建議：</b>${escapeHtml(c.recommended_action || '')}</small></div>`).join('');
 }
 async function loadOpsHealth() {
-  const data = await api('/api/ops/health');
-  renderOpsHealth(data);
+  try {
+    renderOpsHealth(await api('/api/ops/health'));
+  } catch {
+    document.getElementById('opsHealth').textContent = '無法讀取健康檢查，請稍後刷新。';
+  }
 }
 async function loadSoakStatus() {
   const data = await api('/api/ops/soak/status');
@@ -24479,26 +26873,34 @@ async function runSmokeSoak() {
 function renderProfiles(profiles, target='profileCards') {
   const host = document.getElementById(target);
   if (!host) return;
-  host.innerHTML = (profiles || []).map(p => `<div class="profile-card"><h3>${p.name}</h3><div class="row"><span class="badge ${badgeClass(p.state)}">${p.status}</span><span class="badge">${p.egress}</span><span class="badge">${p.ip_policy}</span></div><p class="muted">${p.dns_policy}</p><small>${p.detail || ''}</small></div>`).join('');
+  host.innerHTML = (profiles || []).map(p => `<div class="profile-card"><h3>${escapeHtml(p.name)}</h3><div class="row"><span class="badge ${badgeClass(p.state)}">${escapeHtml(p.status)}</span><span class="badge">${escapeHtml(p.egress)}</span><span class="badge">${escapeHtml(p.ip_policy)}</span></div><p class="muted">${escapeHtml(p.dns_policy)}</p><small>${escapeHtml(p.detail)}</small></div>`).join('');
 }
 function renderDnsSummary(data) {
   const host = document.getElementById('dnsSummary');
   if (!host) return;
   const cards = [
     {label:'DNS 去廣告', value:data.adguard || '未知', detail:'AdGuard Home 負責過濾同 querylog', state:data.adguard_state || 'warn'},
-    {label:'DNS Cache', value:data.cache || 'SmartDNS', detail:'SmartDNS 作唯一 cache 權威', state:data.cache_state || 'ok'},
-    {label:'AI/CN DNS', value:'只回 IPv4', detail:'避免 AI/CN AAAA 外洩', state:'ok'},
-    {label:'Default DNS', value:'IPv4 + IPv6', detail:'default 才同時支援 A/AAAA', state:'ok'}
+    {label:'DNS Cache', value:data.cache || 'SmartDNS', detail:'SmartDNS 作唯一 cache 權威', state:data.cache_state || 'unknown'},
+    {label:'AI/CN DNS 政策', value:'只回 IPv4', detail:'設定限制', state:'unknown'},
+    {label:'Default DNS 政策', value:'支援 A/AAAA', detail:'實際 IPv6 以分流健康檢查為準', state:'unknown'}
   ];
   host.innerHTML = cards.map(card => `<div class="summary-card ${badgeClass(card.state)}"><small>${card.label}</small><strong>${card.value}</strong><small>${card.detail}</small></div>`).join('');
 }
 async function loadUiSummary() {
-  const data = await api('/api/ui/summary');
-  renderSummaryCards(data.cards);
-  renderWarnings(data.warnings);
-  renderProfiles(data.profiles, 'profileCards');
-  renderProfiles(data.profiles, 'splitProfileCards');
-  renderDnsSummary(data.dns || {});
+  const state = document.getElementById('summaryState');
+  try {
+    const data = await api('/api/ui/summary');
+    state.textContent = Number.isFinite(data.sampled_at)
+      ? `採樣時間 ${new Date(data.sampled_at * 1000).toLocaleString()}`
+      : '未有有效健康快照，請稍後刷新。';
+    renderSummaryCards(data.cards);
+    renderWarnings(data.warnings);
+    renderProfiles(data.profiles, 'profileCards');
+    renderProfiles(data.profiles, 'splitProfileCards');
+    renderDnsSummary(data.dns || {});
+  } catch {
+    state.textContent = '無法讀取健康資料。已顯示的資料可能過期，請刷新。';
+  }
 }
 async function loadStatus() {
   const data = await api('/api/status');
@@ -24509,12 +26911,26 @@ async function loadTraffic() {
   const data = await api('/api/traffic');
   document.getElementById('trafficText').textContent = data.text;
 }
-function drawChart(id, points, key, label, color) {
+function sampleTimestamp(point) {
+  const raw = point?.ts;
+  if (raw === null || raw === undefined || raw === '') return null;
+  let timestamp = Number(raw);
+  if (!Number.isFinite(timestamp)) timestamp = Date.parse(raw);
+  if (!Number.isFinite(timestamp)) return null;
+  return timestamp < 1e12 ? timestamp * 1000 : timestamp;
+}
+function formatSampleTime(value) {
+  const wrapper = value && typeof value === 'object' ? value : {ts:value};
+  const timestamp = sampleTimestamp(wrapper);
+  return timestamp === null ? '時間未知' : new Date(timestamp).toLocaleString();
+}
+function drawChart(id, points, metric, color) {
   const canvas = document.getElementById(id);
   if (!canvas) return;
   const ctx = canvas.getContext('2d');
   const w = canvas.width = canvas.clientWidth || 320;
   const h = canvas.height;
+  const left = 42, right = w - 12, top = 30, bottom = h - 38;
   ctx.clearRect(0, 0, w, h);
   ctx.fillStyle = '#f8fafc';
   ctx.fillRect(0, 0, w, h);
@@ -24522,37 +26938,123 @@ function drawChart(id, points, key, label, color) {
   ctx.strokeRect(0.5, 0.5, w - 1, h - 1);
   ctx.fillStyle = '#17202a';
   ctx.font = '12px system-ui';
-  ctx.fillText(label, 10, 18);
-  if (!points.length) return;
-  const vals = points.map(p => Number(p[key]) || 0);
-  const max = Math.max(...vals, 1);
-  ctx.strokeStyle = color;
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  vals.forEach((v, i) => {
-    const x = 10 + (w - 20) * (points.length === 1 ? 0 : i / (points.length - 1));
-    const y = h - 12 - (h - 38) * (v / max);
-    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  ctx.fillText(metric.label, 10, 18);
+  const rows = (Array.isArray(points) ? points : []).filter(point => point && !point.error && sampleTimestamp(point) !== null);
+  if (!rows.length) {
+    ctx.fillStyle = '#687385';
+    ctx.fillText('沒有可用的時間樣本', 10, Math.round(h / 2));
+    return;
+  }
+  const times = rows.map(point => sampleTimestamp(point));
+  const minTime = Math.min(...times), maxTime = Math.max(...times);
+  const valid = rows.map(point => {
+    const raw = point[metric.key];
+    if (raw === null || raw === undefined || raw === '') return null;
+    const value = Number(raw);
+    return Number.isFinite(value) ? value : null;
   });
-  ctx.stroke();
+  const values = valid.filter(value => value !== null);
+  if (!values.length) {
+    ctx.fillStyle = '#687385';
+    ctx.fillText('此指標目前缺測', 10, Math.round(h / 2));
+  } else {
+    const low = Math.min(0, ...values);
+    const high = Math.max(...values);
+    const span = high - low || Math.max(Math.abs(high) * 0.1, 1);
+    const pad = span * 0.08;
+    const yMin = low - pad, yMax = high + pad;
+    const xAt = timestamp => left + (right - left) * (maxTime === minTime ? 0.5 : (timestamp - minTime) / (maxTime - minTime));
+    const yAt = value => bottom - (bottom - top) * (value - yMin) / (yMax - yMin);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    let penDown = false;
+    rows.forEach((point, index) => {
+      const value = valid[index];
+      if (value === null) { penDown = false; return; }
+      const x = xAt(sampleTimestamp(point)), y = yAt(value);
+      if (penDown) ctx.lineTo(x, y); else ctx.moveTo(x, y);
+      penDown = true;
+    });
+    ctx.stroke();
+    ctx.fillStyle = '#687385';
+    ctx.fillText(metric.format(yMax), 4, top + 4);
+    ctx.fillText(metric.format(yMin), 4, bottom);
+  }
   ctx.fillStyle = '#687385';
-  ctx.fillText(String(vals[vals.length - 1].toFixed ? vals[vals.length - 1].toFixed(2) : vals[vals.length - 1]), 10, h - 10);
+  ctx.font = '10px system-ui';
+  const first = formatSampleTime(minTime), last = formatSampleTime(maxTime);
+  const compact = value => value.replace(/:\d{2}(?=\s|$)/, '');
+  if (maxTime === minTime) {
+    ctx.fillText(compact(first), left, h - 8);
+  } else {
+    ctx.fillText(compact(first), left, h - 8);
+    ctx.fillText(compact(formatSampleTime(minTime + (maxTime - minTime) / 2)), Math.max(left, (w - 80) / 2), h - 8);
+    ctx.fillText(compact(last), Math.max(left, right - 90), h - 8);
+  }
 }
+const trendMetrics = [
+  ['conntrackChart', {key:'conntrack_usage_ratio', label:'Conntrack 使用率（%）', format:value => (value * 100).toFixed(1) + '%'}, '#0b5cad'],
+  ['latencyChart', {key:'dns_latency_p95_ms', label:'DNS p95（ms）', format:value => value.toFixed(1) + ' ms'}, '#9a6700'],
+  ['profileAiChart', {key:'profile_connections_ai', label:'AI 連線數', format:value => Math.round(value) + ' 條'}, '#137a3a'],
+  ['profileCnChart', {key:'profile_connections_cn', label:'CN 連線數', format:value => Math.round(value) + ' 條'}, '#7c3aed'],
+  ['profileDefaultChart', {key:'profile_connections_default', label:'Default 連線數', format:value => Math.round(value) + ' 條'}, '#b42318']
+];
 async function loadMetrics() {
-  const data = await api('/api/metrics/history');
-  const points = data.samples || [];
-  drawChart('conntrackChart', points, 'conntrack_usage_ratio', 'conntrack usage', '#0b5cad');
-  drawChart('latencyChart', points, 'dns_latency_p95_ms', 'DNS p95 latency ms', '#9a6700');
-  drawChart('profileChart', points, 'profile_connections_ai', 'AI active connections', '#137a3a');
-  drawChart('ipsecChart', points, 'health_status', 'health status 0/1/2', '#b42318');
+  const meta = document.getElementById('metricsMeta');
+  try {
+    const data = await api('/api/metrics/history');
+    const points = Array.isArray(data.samples) ? data.samples : [];
+    const error = points.find(row => row?.error);
+    if (error) {
+      meta.textContent = '無法讀取趨勢資料：' + error.error;
+      trendMetrics.forEach(([id, metric]) => drawChart(id, [], metric, '#687385'));
+      return;
+    }
+    const timed = points.filter(point => point && sampleTimestamp(point) !== null);
+    if (!timed.length) meta.textContent = '來源：metrics.sqlite3；目前沒有帶 ts 的趨勢樣本。';
+    else meta.textContent = `來源：metrics.sqlite3；${timed.length} 筆樣本，${formatSampleTime(timed[0].ts)} 至 ${formatSampleTime(timed[timed.length - 1].ts)}；缺測留空。`;
+    trendMetrics.forEach(([id, metric, color]) => drawChart(id, timed, metric, color));
+  } catch (error) {
+    meta.textContent = '無法讀取趨勢資料：' + (error?.message || String(error));
+    trendMetrics.forEach(([id, metric]) => drawChart(id, [], metric, '#687385'));
+  }
+}
+let lastConnectionsData = {connections:[]};
+function renderConnections() {
+  const data = lastConnectionsData || {};
+  const all = Array.isArray(data.connections) ? data.connections : [];
+  const selectedProfile = document.getElementById('connectionProfileFilter')?.value || '';
+  const query = (document.getElementById('connectionSearch')?.value || '').trim().toLowerCase();
+  const filtered = all.filter(connection => {
+    const profile = String(connection.profile || 'unknown').toLowerCase();
+    if (selectedProfile && (selectedProfile === 'unknown' ? ['ai','cn','default'].includes(profile) : profile !== selectedProfile)) return false;
+    if (!query) return true;
+    return [connection.client, connection.domain, connection.domain_source, connection.destination, connection.protocol, connection.ip_version, connection.profile, connection.profile_source, connection.state]
+      .some(value => String(value ?? '').toLowerCase().includes(query));
+  });
+  const rows = filtered.map(connection => `<tr><td>${escapeHtml(connection.client || '未知')}</td><td>${escapeHtml(connection.domain || '(unknown)')}</td><td>${escapeHtml(connection.domain_source || 'unknown')}</td><td>${escapeHtml(connection.destination || '未知')}</td><td>${escapeHtml(connection.protocol || '未知')}</td><td>${escapeHtml(connection.ip_version || '未知')}</td><td>${escapeHtml(connection.profile || 'unknown')}</td><td>${escapeHtml(connection.profile_source || 'unknown')}</td><td>${escapeHtml(connection.state || '未知')}</td></tr>`).join('');
+  document.getElementById('connectionsTable').innerHTML = `<table><thead><tr><th>Client</th><th>Domain</th><th>Domain source</th><th>Destination</th><th>Proto</th><th>IP</th><th>出口</th><th>判斷來源</th><th>狀態</th></tr></thead><tbody>${rows || '<tr><td colspan="9" class="muted">沒有符合條件的連線</td></tr>'}</tbody></table>`;
+  const profileText = selectedProfile ? `；出口篩選：${selectedProfile}` : '';
+  const searchText = query ? '；已套用文字搜尋' : '';
+  document.getElementById('connectionsMeta').textContent = `顯示 ${filtered.length} / API 回傳 ${all.length} 條連線${profileText}${searchText}。採樣時間：${data.sampled_at === undefined || data.sampled_at === null ? '未提供' : formatSampleTime(data.sampled_at)}。來源：${data.source || '未提供'}。` +
+    (data.truncated === true ? ' API 已截斷，結果不完整。' : data.truncated === false ? ' API 標示未截斷。' : ' 截斷狀態未提供，清單完整性未知。');
 }
 async function loadConnections() {
-  const data = await api('/api/connections');
-  const rows = data.connections.map(c => `<tr><td>${c.client}</td><td>${c.domain || '<span class="muted">(unknown)</span>'}</td><td>${c.domain_source}</td><td>${c.destination}</td><td>${c.protocol}</td><td>${c.ip_version}</td><td>${c.profile}</td><td>${c.profile_source}</td><td>${c.state}</td></tr>`).join('');
-  document.getElementById('connectionsTable').innerHTML = `<table><thead><tr><th>Client</th><th>Domain</th><th>Domain source</th><th>Destination</th><th>Proto</th><th>IP</th><th>出口</th><th>判斷來源</th><th>狀態</th></tr></thead><tbody>${rows || '<tr><td colspan="9" class="muted">沒有活躍連線</td></tr>'}</tbody></table>`;
+  const meta = document.getElementById('connectionsMeta');
+  meta.textContent = '正在讀取連線資料…';
+  try {
+    lastConnectionsData = await api('/api/connections');
+    renderConnections();
+  } catch (error) {
+    lastConnectionsData = {connections:[]};
+    document.getElementById('connectionsTable').textContent = '無法讀取連線資料。';
+    meta.textContent = '無法讀取連線資料：' + (error?.message || String(error));
+  }
 }
 async function loadConfig() {
   const data = await api('/api/config');
+  configBaseline = {...data};
   renderConfigGroups(data);
   const fields = {socksListen:'SINGBOX_SOCKS_LISTEN', socksPort:'SINGBOX_SOCKS_PORT',
     updateTime:'DNSCOMPLEX_UPDATE_TIME', mssCurrent:'IPSEC_TCP_MSS',
@@ -24605,6 +27107,7 @@ function renderConfigGroups(data) {
       const value = data[key] || '';
       const input = document.createElement(value.length > 70 ? 'textarea' : 'input');
       input.id = 'cfg_' + key;
+      label.htmlFor = input.id;
       input.setAttribute('data-config-key', key);
       input.value = value;
       wrap.appendChild(label);
@@ -24630,14 +27133,54 @@ function renderDomainSections(sections) {
 }
 async function saveConfig() {
   const payload = {};
+  const submitted = [];
+  const conflicts = [];
+  const sensitive = key => /^(AI|CN)_XRAY_(URI|OUTBOUND_JSON)$/.test(key);
   document.querySelectorAll('[data-config-key]').forEach(input => {
-    payload[input.getAttribute('data-config-key')] = input.value;
+    if (dirtyFields.has(input.id)) {
+      const key = input.getAttribute('data-config-key');
+      const before = configEditBaselines.get(input.id);
+      if (before && before.etag !== configEtag && (before.value !== configBaseline[key] || sensitive(key))) conflicts.push(key);
+      payload[key] = input.value;
+      submitted.push(input.id);
+    }
   });
-  await runWithOutput('configOutput', () => api('/api/config', {method:'POST', body: JSON.stringify(payload)}), false, configKeys.map(key => 'cfg_' + key));
+  if (conflicts.length) {
+    writeOutput('configOutput', `這些欄位自編輯後已更新。請先核對草稿，再捨棄未儲存欄位及重新編輯：${conflicts.join('、')}`);
+    return;
+  }
+  if (!submitted.length) {
+    writeOutput('configOutput', '沒有變更。');
+    return;
+  }
+  const baseline = {...configBaseline};
+  await runWithOutput('configOutput', async () => {
+    const send = () => api('/api/config', {method:'POST', body: JSON.stringify(payload),
+      headers: configEtag ? {'If-Match': configEtag} : {}});
+    try {
+      return await send();
+    } catch (err) {
+      if (err.status !== 412) throw err;
+      const latest = await api('/api/config');
+      const conflict = Object.keys(payload).filter(key => baseline[key] !== latest[key] || sensitive(key));
+      if (conflict.length || !configEtag) return {ok:false, output:`設定已被更新，請核對這些欄位後再儲存：${conflict.join('、')}`};
+      return send();
+    }
+  }, false, submitted);
   await refreshAll();
 }
-async function runAction(action) {
-  await runWithOutput(activeOutputTarget(), () => api('/api/action', {method:'POST', body: JSON.stringify({action})}));
+async function discardAdvancedDraft() {
+  const advanced = Array.from(dirtyFields).filter(id => id.startsWith('cfg_'));
+  if (!advanced.length || !window.confirm('捨棄全部未儲存的進階欄位？')) return;
+  for (const id of advanced) {
+    dirtyFields.delete(id);
+    configEditBaselines.delete(id);
+    refreshConfigField(id, configBaseline[id.slice(4)] || '');
+  }
+  await refreshAll();
+}
+async function runAction(action, target=activeOutputTarget()) {
+  await runWithOutput(target, () => api('/api/action', {method:'POST', body: JSON.stringify({action})}));
   await refreshAll();
 }
 async function domainAction(action) {
@@ -24645,12 +27188,33 @@ async function domainAction(action) {
   await refreshAll();
 }
 async function rulesDomain(action) {
-  await runWithOutput('splitOutput', () => api('/api/rules/domain', {method:'POST', body: JSON.stringify({action, profile:domainProfile.value, value:domainValue.value})}));
-  await refreshAll();
+  const input = {action, profile:domainProfile.value, kind:domainKind.value, value:domainValue.value};
+  const result = await runWithOutput('splitOutput', () => api('/api/rules/preview', {method:'POST', body: JSON.stringify(input)}));
+  rulePreview = result.ok ? {input, result} : null;
+  document.getElementById('applyRulePreviewButton').disabled = !rulePreview;
+}
+let rulePreview = null;
+async function applyRulePreview() {
+  const saved = rulePreview;
+  if (!saved || saved.input.profile !== domainProfile.value || saved.input.kind !== domainKind.value || saved.input.value !== domainValue.value) {
+    writeOutput('splitOutput', '輸入已改動，請先重新預覽。');
+    return;
+  }
+  rulePreview = null;
+  document.getElementById('applyRulePreviewButton').disabled = true;
+  const payload = {profile:saved.input.profile, action:saved.input.action, value:saved.result.values.join('\n')};
+  await runWithOutput('splitOutput', () => api('/api/rules/domain', {method:'POST',
+    headers:{'If-Match':saved.result.revision}, body:JSON.stringify(payload)}));
+  await loadDomains();
 }
 async function rulesRebuild() {
   await runWithOutput('splitOutput', () => api('/api/rules/rebuild', {method:'POST', body: JSON.stringify({})}));
   await refreshAll();
+}
+function syncEgressModeFields(profile) {
+  const mode = document.getElementById(profile + 'EgressMode')?.value || 'ipsec';
+  document.getElementById(profile + 'IpsecFields')?.classList.toggle('active', mode === 'ipsec');
+  document.getElementById(profile + 'XrayFields')?.classList.toggle('active', mode === 'xray');
 }
 async function testEgress(profile) {
   const upper = profile === 'ai' ? 'ai' : 'cn';
@@ -24698,22 +27262,42 @@ async function testLocalName() {
   await runWithOutput('configOutput', () => api('/api/action', {method:'POST', body: JSON.stringify({action:'test-local-name', host:localHostName.value})}));
 }
 async function traceDomainAction() {
-  await runWithOutput('output', () => api('/api/action', {method:'POST', body: JSON.stringify({action:'trace-domain', value:traceDomain.value})}));
+  await runWithOutput('maintenanceTraceOutput', () => api('/api/action', {method:'POST', body: JSON.stringify({action:'trace-domain', value:traceDomain.value})}));
 }
 async function traceDomainValue(value) {
-  if (!value) return;
-  const target = document.getElementById('splitOutput') && document.getElementById('split').classList.contains('active') ? 'splitOutput' : 'dailyOutput';
-  await runWithOutput(target, () => api('/api/action', {method:'POST', body: JSON.stringify({action:'trace-domain', value})}));
+  const domain = String(value || '').trim();
+  if (!domain) return;
+  const inSplit = document.getElementById('split')?.classList.contains('active');
+  const target = inSplit ? 'splitTraceOutput' : 'dailyTraceOutput';
+  await runWithOutput(target, () => api('/api/action', {method:'POST', body: JSON.stringify({action:'trace-domain', value:domain})}));
 }
 async function loadWizardSchema() {
   const data = await runWithOutput('wizardOutput', () => api('/api/wizard/schema'));
   if (!wizardConfig.value) wizardConfig.value = data.template || '';
 }
+let wizardValidatedValue = null;
+function syncWizardButton() {
+  const button = document.getElementById('applyWizardButton');
+  const candidate = document.getElementById('wizardConfig');
+  if (button) button.disabled = uiOperationBusy || wizardValidatedValue === null || candidate?.value !== wizardValidatedValue;
+}
 async function validateWizard() {
-  await runWithOutput('wizardOutput', () => api('/api/wizard/validate', {method:'POST', body: JSON.stringify({config:wizardConfig.value})}));
+  const config = wizardConfig.value;
+  wizardValidatedValue = null;
+  syncWizardButton();
+  if (!config.trim()) { writeOutput('wizardOutput', '設定內容為空白，請先載入或貼上 config.env。'); return; }
+  const result = await runWithOutput('wizardOutput', () => api('/api/wizard/validate', {method:'POST', body: JSON.stringify({config})}));
+  if (result?.ok === true && wizardConfig.value === config) wizardValidatedValue = config;
+  syncWizardButton();
 }
 async function applyWizard() {
-  await runWithOutput('wizardOutput', () => api('/api/wizard/apply', {method:'POST', body: JSON.stringify({config:wizardConfig.value})}), false, ['wizardConfig']);
+  const config = wizardConfig.value;
+  if (!config.trim()) { writeOutput('wizardOutput', '設定內容為空白，請先載入或貼上 config.env。'); return; }
+  if (wizardValidatedValue === null) { writeOutput('wizardOutput', '尚未驗證目前設定，請先按「驗證」。'); return; }
+  if (wizardValidatedValue !== config) { wizardValidatedValue = null; syncWizardButton(); writeOutput('wizardOutput', '設定已變更，先前驗證已過期，請重新驗證。'); return; }
+  const result = await runWithOutput('wizardOutput', () => api('/api/wizard/apply', {method:'POST', body: JSON.stringify({config})}), false, ['wizardConfig']);
+  if (result?.ok === true) wizardValidatedValue = null;
+  syncWizardButton();
   await refreshAll();
 }
 async function loadUpdateStatus() {
@@ -24724,14 +27308,108 @@ async function runUpdate() {
   await refreshAll();
 }
 async function supportBundle() {
-  await runWithOutput('diagnosticsOutput', () => api('/api/support-bundle', {method:'POST', body: JSON.stringify({include_logs:bundleLogs.value})}));
+  const link = document.getElementById('bundleDownload');
+  link.hidden = true;
+  const result = await runWithOutput('diagnosticsOutput', () => api('/api/support-bundle', {method:'POST', body: JSON.stringify({include_logs:bundleLogs.value})}));
+  if (result?.ok && /^[a-f0-9]{32}$/.test(result.bundle_id)) {
+    link.href = '/api/support-bundle/' + result.bundle_id;
+    link.hidden = false;
+  }
 }
-async function refreshAll() { await Promise.all([loadUiSummary(), loadOpsHealth(), loadSoakStatus(), loadStatus(), loadTraffic(), loadConnections(), loadConfig(), loadDomains(), loadMetrics()]); }
+async function loadOperationHistory() {
+  try {
+    const data = await api('/api/operations');
+    writeOutput('operationHistory', data.operations?.length ? data : '暫無操作紀錄。');
+  } catch {
+    writeOutput('operationHistory', '操作紀錄暫不可用，請核對登入及連線。');
+  }
+}
+async function signOut() {
+  const res = await fetch('/logout', {method:'POST'});
+  if (res.ok || res.status === 401) location.assign('/login');
+}
+async function loadIdentityPanel() {
+  await runWithOutput('identityOutput', () => api('/api/users'));
+}
+async function loadAudit() {
+  await runWithOutput('identityOutput', () => api('/api/audit'));
+}
+async function saveIdentity(action) {
+  const username = document.getElementById('identityUser').value.trim();
+  const password = document.getElementById('identityPass');
+  const role = document.getElementById('identityRole').value;
+  if (!username) return writeOutput('identityOutput', '請輸入用戶名稱。');
+  if (action === 'delete' && !window.confirm(`確認移除帳號 ${username}？`)) return;
+  const payload = {action, username};
+  if (action !== 'delete') {
+    payload.role = role;
+    payload.profiles = Array.from(document.getElementById('identityProfiles').selectedOptions, item => item.value);
+    if (password.value) payload.password = password.value;
+  }
+  const result = await runWithOutput('identityOutput', () => api('/api/users', {method:'POST',body:JSON.stringify(payload)}));
+  if (result?.ok) password.value = '';
+}
+async function loadSessionIdentity() {
+  try {
+    const identity = await api('/api/me');
+    document.getElementById('signedInAs').textContent = `${identity.username} · ${identity.role}`;
+    document.getElementById('gatewayAdminActions').hidden = identity.role !== 'admin';
+  } catch {
+    document.getElementById('signedInAs').textContent = '登入狀態未知';
+  }
+}
+async function loadTimeline() {
+  try {
+    const data = await api('/api/ops/timeline');
+    writeOutput('timelineOutput', data);
+  } catch {
+    writeOutput('timelineOutput', '暫時無法讀取事故證據。');
+  }
+}
+async function loadGateways() {
+  try {
+    const data = await api('/api/gateways');
+    writeOutput('gatewayOutput', data.gateways?.length ? data : '尚未登記閘道。');
+  } catch {
+    writeOutput('gatewayOutput', '暫時無法讀取閘道清單。');
+  }
+}
+async function saveGateway(action) {
+  const site = document.getElementById('gatewaySite').value.trim();
+  const gateway = document.getElementById('gatewayName').value.trim();
+  const role = document.getElementById('gatewayRole').value;
+  await runWithOutput('gatewayActionOutput', () => api('/api/gateways', {method:'POST',body:JSON.stringify({action,site,gateway,role})}));
+  await loadGateways();
+}
+async function resumePendingOperation() {
+  const id = retainedOperationId();
+  if (!id) return writeOutput('operationHistory', '這個瀏覽器沒有待確認的操作。');
+  await runWithOutput('operationHistory', () => pollOperation(id), true);
+}
+async function refreshAll(tab=currentTab) {
+  const sections = {
+    overview:[[loadUiSummary, 'summaryState'], [loadOpsHealth, 'opsHealth']],
+    dns:[[loadUiSummary, 'dnsOutput']],
+    split:[[loadUiSummary, 'splitOutput'], [loadConfig, 'splitOutput'], [loadDomains, 'domainsText']],
+    traffic:[[loadMetrics, 'metricsMeta'], [loadTraffic, 'trafficText']],
+    connections:[[loadConnections, 'connectionsMeta']],
+    config:[[loadConfig, 'configOutput']],
+    services:[[loadStatus, 'statusText']],
+    fleet:[[loadGateways, 'gatewayOutput']]
+  };
+  await Promise.all((sections[tab] || []).map(async ([load, target]) => {
+    try { await load(); }
+    catch { writeOutput(target, '無法刷新這一項資料，請核對登入權限及連線。'); }
+  }));
+}
+syncEgressModeFields('ai');
+syncEgressModeFields('cn');
 const pendingOperation = localStorage.getItem('dnscomplexOperation');
 if (pendingOperation && /^[a-f0-9]{32}$/.test(pendingOperation)) {
   runWithOutput('output', () => pollOperation(pendingOperation), true);
 }
-refreshAll().catch(err => showOutput(String(err)));
+refreshAll();
+loadSessionIdentity();
 </script>
 </body>
 </html>"""
@@ -24739,7 +27417,7 @@ refreshAll().catch(err => showOutput(String(err)));
 def parse_config():
     if not os.path.exists(CONFIG):
         return {}
-    return parse_env_file(CONFIG, ALLOWED_KEYS)
+    return load_effective_config(CONFIG, ALLOWED_KEYS)
 
 def write_config(updated):
     with tempfile.NamedTemporaryFile("w", delete=False) as fh:
@@ -24764,6 +27442,11 @@ def safe_config():
         else:
             safe[key] = value
     return safe
+
+def config_revision():
+    info = os.stat(CONFIG, follow_symlinks=False)
+    stamp = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size)
+    return '"' + hashlib.sha256(repr(stamp).encode()).hexdigest() + '"'
 
 def redact_text(text):
     args = [sys.executable, REDACTOR]
@@ -24895,20 +27578,125 @@ OPERATION_PATHS = {"/api/config":"config", "/api/wizard/apply":"wizard-apply",
 class OperationConflict(ValueError):
     pass
 
-def operation_submit(action, payload):
-    proc = subprocess.run([sys.executable,OPERATION_HELPER,"submit",action],
+class ConfigPrecondition(ValueError):
+    pass
+
+def operation_submit(action, payload, *, request_id=None, if_match=None, actor=None):
+    command = [sys.executable, OPERATION_HELPER, "submit", action]
+    if request_id is not None or if_match is not None or actor is not None:
+        command.extend([request_id or "", if_match or "", actor or ""])
+    proc = subprocess.run(command,
         input=json.dumps(payload),text=True,capture_output=True,timeout=20)
     if proc.returncode == 3: raise OperationConflict("Operation busy or recovery pending; no automatic retry.")
+    if proc.returncode == 5: raise ConfigPrecondition("Configuration changed since it was read.")
     if proc.returncode: raise ValueError("Operation could not be safely submitted; no automatic retry.")
     return json.loads(proc.stdout)
 
-def operation_status(operation_id):
+def operation_status(operation_id, actor=None):
     if not re.fullmatch(r"[a-f0-9]{32}", operation_id): return None
-    proc = subprocess.run([sys.executable,OPERATION_HELPER,"status",operation_id],
+    command = [sys.executable, OPERATION_HELPER, "status", operation_id]
+    if actor is not None:
+        command.append(actor)
+    proc = subprocess.run(command,
         text=True,capture_output=True,timeout=5)
     if proc.returncode == 4: return None
     if proc.returncode: raise ValueError("Operation status unavailable.")
     return json.loads(proc.stdout)
+
+def operation_history(actor=None):
+    command = [sys.executable, OPERATION_HELPER, "list"]
+    if actor is not None:
+        command.append(actor)
+    proc = subprocess.run(command, text=True,
+                          capture_output=True, timeout=5, check=True)
+    return json.loads(proc.stdout)
+
+def alert_summary():
+    if parse_config().get('PROMETHEUS_MODE') != 'local':
+        return {'status': 'disabled', 'alerts': []}
+    connection = HTTPConnection('127.0.0.1', 9093, timeout=2)
+    try:
+        connection.request('GET', '/api/v2/alerts')
+        response = connection.getresponse()
+        raw = response.read(131073)
+        if response.status != 200 or len(raw) > 131072:
+            raise ValueError('invalid alert response')
+        entries = json.loads(raw)
+        if not isinstance(entries, list):
+            raise ValueError('invalid alert list')
+        alerts = []
+        for entry in entries[:50]:
+            labels = entry.get('labels', {})
+            name, severity = labels.get('alertname'), labels.get('severity')
+            if not isinstance(name, str) or not name.startswith('Dnscomplex') or severity not in ('warning', 'critical'):
+                continue
+            profile = labels.get('profile')
+            alerts.append({'name': name[:96], 'severity': severity,
+                           'profile': profile if profile in ('ai', 'cn', 'default') else None,
+                           'started_at': str(entry.get('startsAt', ''))[:40],
+                           'state': 'silenced' if entry.get('status', {}).get('silencedBy') else 'active'})
+        return {'status': 'ok', 'alerts': alerts}
+    except (AttributeError, OSError, ValueError, RecursionError):
+        return {'status': 'unknown', 'alerts': []}
+    finally:
+        connection.close()
+
+EVENT_DIR = Path('/var/lib/dnscomplex-web/events')
+EVENT_LIMIT = 128
+
+def events_db():
+    EVENT_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = EVENT_DIR.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o077 or info.st_uid != os.geteuid():
+        raise ValueError('event directory is not private')
+    path = EVENT_DIR / 'timeline.sqlite3'
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077 or info.st_uid != os.geteuid():
+            raise ValueError('event database is not private')
+    finally:
+        os.close(fd)
+    return sqlite3.connect(path, timeout=2)
+
+def record_lan_event(sample):
+    if not isinstance(sample, dict) or sample.get('schema_version') != 1:
+        raise ValueError('invalid LAN sample')
+    identity = sample.get('source_identity')
+    if not isinstance(identity, str) or not re.fullmatch(r'[a-zA-Z0-9_.:-]{1,128}', identity):
+        raise ValueError('invalid LAN identity')
+    stamp = sample.get('sampled_at')
+    if not isinstance(stamp, str) or len(stamp) > 40:
+        raise ValueError('invalid LAN sample time')
+    observed = datetime.fromisoformat(stamp.replace('Z', '+00:00'))
+    if observed.tzinfo is None or not 0 <= time.time() - observed.timestamp() <= 7*86400:
+        raise ValueError('invalid or out-of-window LAN sample time')
+    elapsed, timeout = sample.get('elapsed_seconds'), sample.get('timeout_seconds')
+    if (type(elapsed) not in (int, float) or type(timeout) not in (int, float) or
+            not 0 <= elapsed <= timeout <= 5 or sample.get('deadline_exceeded') is not False):
+        raise ValueError('LAN evidence was not accepted within its original deadline')
+    def state(item, choices):
+        value = item.get('status') if isinstance(item, dict) else None
+        return value if value in choices else 'unknown'
+    responses = sample.get('dns') if isinstance(sample.get('dns'), dict) else {}
+    evidence = {'source_identity': identity, 'sampled_at': observed.astimezone(timezone.utc).isoformat(),
+                'dns': {qtype: state(responses.get(qtype), ('success', 'failure')) for qtype in ('A', 'AAAA')},
+                'https': state(sample.get('https'), ('success', 'failure')),
+                'egress': state(sample.get('egress'), ('verified',))}
+    with closing(events_db()) as db, db:
+        db.execute('CREATE TABLE IF NOT EXISTS lan (sampled REAL, identity TEXT, evidence TEXT, PRIMARY KEY(sampled, identity))')
+        db.execute('INSERT OR IGNORE INTO lan VALUES (?,?,?)', (observed.timestamp(), identity, json.dumps(evidence)))
+        db.execute('DELETE FROM lan WHERE sampled < ?', (time.time() - 7*86400,))
+        db.execute('DELETE FROM lan WHERE rowid IN (SELECT rowid FROM lan ORDER BY sampled DESC LIMIT -1 OFFSET ?)', (EVENT_LIMIT,))
+    return evidence
+
+def lan_timeline():
+    if not (EVENT_DIR / 'timeline.sqlite3').exists():
+        return []
+    with closing(events_db()) as db:
+        values = db.execute('SELECT evidence FROM lan WHERE sampled >= ? ORDER BY sampled DESC LIMIT 40',
+                            (time.time() - 7*86400,)).fetchall()
+    return [json.loads(value[0]) for value in values]
 
 def shell_output(args, timeout=20):
     try:
@@ -24989,6 +27777,68 @@ def read_list_file(path):
             if value and not value.startswith("#"):
                 items.append(value)
     return items
+
+RULE_DIR = Path('/var/lib/dnscomplex/geosite')
+
+def preview_rules(payload):
+    profile = payload.get('profile')
+    action = payload.get('action')
+    kind = payload.get('kind', 'mixed')
+    source = payload.get('value')
+    if (profile not in ('ai', 'cn') or action not in ('add', 'remove') or kind not in ('mixed', 'domain', 'source')
+            or not isinstance(source, str) or not source.strip() or len(source.encode()) > 1048576):
+        return {'ok': False, 'output': '請選擇分流、操作及項目類型，並輸入規則。'}
+    lines = source.splitlines()
+    if len(lines) > 4096:
+        return {'ok': False, 'output': '一次最多預覽 4096 行。'}
+    revision = config_revision()
+    cfg = parse_config()
+    current = {}
+    for key, name, config in (('ai', 'ai.custom', 'AI_GEOSITE_SOURCES'), ('cn', 'cn-video.custom', 'CN_VIDEO_SOURCES')):
+        custom = RULE_DIR / name
+        if custom.exists() and custom.stat().st_size > 4 * 1024 * 1024:
+            return {'ok': False, 'output': '現有自訂規則太大，無法安全預覽。'}
+        current[key] = {value.lower() for value in read_list_file(custom) + cfg.get(config, '').split()}
+    other = 'cn' if profile == 'ai' else 'ai'
+    names = set()
+    rows = []
+    values = []
+    for line_no, line in enumerate(lines, 1):
+        raw = line.strip().lower()
+        if not raw:
+            continue
+        prefix, sep, body = raw.partition(':')
+        marked = bool(sep and prefix in ('full', 'domain'))
+        is_domain = '.' in raw or marked
+        name = (body if marked else raw).removesuffix('.') if is_domain else raw
+        value = prefix + ':' + name if marked else name
+        if is_domain:
+            valid = '.' in name and len(name) <= 253 and all(
+                re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', label) for label in name.split('.'))
+            valid = valid and kind != 'source'
+        else:
+            valid = kind != 'domain' and bool(re.fullmatch(r'[a-z0-9][a-z0-9_@!:+-]{0,127}', value))
+        if not valid:
+            state = 'invalid'
+        elif value in names:
+            state = 'duplicate'
+        else:
+            values.append(value)
+            names.add(value)
+            if action == 'add' and (value in current[other] or name in current[other]):
+                state = 'overlap'
+            elif (action == 'add' and value in current[profile]) or (action == 'remove' and value not in current[profile]):
+                state = 'unchanged'
+            else:
+                state = action
+        rows.append({'line': line_no, 'value': value[:253], 'state': state})
+    valid = bool(values) and all(row['state'] != 'invalid' for row in rows) and config_revision() == revision
+    mapping = {'invalid': '格式不正確', 'overlap': '另一分流有相同項目', 'unchanged': '無變更',
+               'duplicate': '重複，已合併', 'add': '新增', 'remove': '移除'}
+    text = '\n'.join(f"{row['line']}. {row['value']} · {mapping[row['state']]}" for row in rows[:100])
+    if len(rows) > 100:
+        text += f'\n其餘 {len(rows)-100} 行請查看完整結果。'
+    return {'ok': valid, 'rows': rows, 'values': values, 'revision': revision, 'output': text}
 
 def domains_model():
     return {
@@ -25208,20 +28058,20 @@ def active_connections():
         conn["profile"], conn["profile_source"] = classify_destination(dst, ai_ips, cn_ips)
         rows.append(conn)
     rows.sort(key=lambda item: (item["profile"], item["client"], item["domain"], item["destination"]))
-    return rows[:300]
+    return {"connections": rows[:300], "truncated": len(rows) > 300, "sampled_at": int(time.time()),
+            "source": "conntrack / AdGuard querylog / nftset，出口歸類是推定"}
 
 def metrics_current():
-    out = shell_output([sys.executable, "/usr/local/lib/dnscomplex-metrics/exporter.py", "--current"], 3)
-    try:
-        return json.loads(out)
-    except json.JSONDecodeError:
-        return {"error": out}
+    if metrics_exporter is not None:
+        data = metrics_exporter.read_snapshot(metrics_exporter.SNAPSHOT, metrics_exporter.METRIC_AGE)
+        if data and isinstance(data.get("metrics"), dict):
+            return data["metrics"]
+    return {"error": "no fresh metrics snapshot"}
 
 def metrics_history(limit=720):
     path = "/var/lib/dnscomplex/metrics.sqlite3"
     if not os.path.exists(path):
         return []
-    metrics_current()
     try:
         with sqlite3.connect(path) as con:
             con.row_factory = sqlite3.Row
@@ -25233,71 +28083,60 @@ def metrics_history(limit=720):
     except Exception as exc:
         return [{"error": str(exc)}]
 
-def service_active(name):
-    return shell_output(["systemctl", "is-active", name], 5).strip() == "active"
-
 def ui_summary():
     cfg = parse_config()
-    health_raw = shell_output([DNSCOMPLEX, "health", "--json"], 15)
-    try:
-        health = json.loads(health_raw)
-    except json.JSONDecodeError:
-        health = {"status": "degraded", "error": health_raw}
+    health = ops_health()
+    checks = {entry['name']: entry for entry in health.get('checks', [])}
+    states = {'ok': 'ok', 'warn': 'warn', 'fail': 'bad'}
+    labels = {'ok': '正常', 'warn': '需檢查', 'bad': '異常', 'unknown': '未知'}
 
-    adguard_ok = service_active("AdGuardHome.service")
-    smartdns_ok = service_active("smartdns.service")
-    singbox_ok = service_active("sing-box.service")
-    nft_ok = service_active("nftables.service")
-    xray_ok = service_active("xray-dnscomplex.service")
-    ai_mode = cfg.get("AI_EGRESS_MODE", "ipsec")
-    cn_mode = cfg.get("CN_EGRESS_MODE", "ipsec")
-    ipsec_ok = bool(health.get("ipsec_ok", False))
-    conntrack = float(health.get("conntrack_usage_percent", 0) or 0)
-    dns_latency = health.get("dns_latency_ms", "-")
-    default_ipv6 = cfg.get("DEFAULT_IPV6_MODE", "auto")
+    def check_state(name):
+        return states.get(checks.get(name, {}).get('status'), 'unknown')
 
-    cards = [
-        {"label": "上網狀態", "value": "正常" if health.get("status") == "healthy" else "需檢查", "detail": f"DNS {dns_latency}ms / conntrack {conntrack:.2f}%", "state": "ok" if health.get("status") == "healthy" else "bad"},
-        {"label": "DNS 去廣告", "value": "啟用" if adguard_ok and smartdns_ok else "異常", "detail": "AdGuard 過濾，SmartDNS cache", "state": "ok" if adguard_ok and smartdns_ok else "bad"},
-        {"label": "AI 分流", "value": ai_mode.upper(), "detail": "只走 IPv4，避免 AAAA 外洩", "state": "ok" if (ai_mode == "xray" and xray_ok) or (ai_mode == "ipsec" and ipsec_ok) else "warn"},
-        {"label": "CN 分流", "value": cn_mode.upper(), "detail": "只走 IPv4，SmartDNS 寫 nftset", "state": "ok" if (cn_mode == "xray" and xray_ok) or (cn_mode == "ipsec" and ipsec_ok) else "warn"},
-        {"label": "IPv6 / Default", "value": default_ipv6, "detail": "default 可用 IPv4 + IPv6", "state": "ok" if default_ipv6 in {"auto", "on"} else "warn"},
-    ]
+    profiles = []
+    for profile in ('ai', 'cn'):
+        mode = cfg.get(f'{profile.upper()}_EGRESS_MODE', 'ipsec')
+        service = check_state(f'{profile}-{mode}-selected-egress')
+        probe = f'{profile}-{mode}-dataplane-probe'
+        traffic = check_state(probe)
+        detail = checks.get(probe, {}).get('detail') or '未取得流量實測證據。'
+        gate = re.search(r'\bgate=(open|closed)\b', detail)
+        state = 'bad' if service == 'bad' or traffic == 'bad' else traffic if service == 'ok' else service
+        profiles.append({'name': profile.upper(), 'status': labels[state], 'state': state, 'egress': mode,
+                         'ip_policy': '只 IPv4', 'dns_policy': 'SmartDNS 只回 A 記錄', 'detail': detail,
+                         'service_state': service, 'traffic_evidence': traffic,
+                         'gate': gate.group(1) if gate else 'unknown'})
+    default = check_state('default-ipv4-connectivity')
+    ipv6 = cfg.get('DEFAULT_IPV6_MODE', 'auto')
+    ipv6_state = check_state('default-ipv6-connectivity') if ipv6 != 'off' else 'disabled'
+    profiles.append({'name': 'Default', 'status': labels[default], 'state': default, 'egress': 'RouterOS',
+                     'ip_policy': 'IPv4 + IPv6' if ipv6_state == 'ok' else 'IPv4',
+                     'dns_policy': '依本次連通檢查顯示', 'detail': '閘道 IPv4／IPv6 探測',
+                     'traffic_evidence': default, 'ipv6_state': ipv6_state})
 
-    warnings = []
-    if not singbox_ok:
-        warnings.append({"title": "sing-box 未正常運行", "detail": "TUN / SOCKS / 分流會受影響。", "next": "到「進階 > 進階維護」按 Doctor，再按修正設定。"})
-    if not adguard_ok or not smartdns_ok:
-        warnings.append({"title": "DNS 服務異常", "detail": "AdGuard 或 SmartDNS 未 active，手機可能會解析失敗。", "next": "到「日常 > 上網測試」按測試 DNS；失敗再到「進階維護」按修正設定。"})
-    if not nft_ok:
-        warnings.append({"title": "nftables 異常", "detail": "AI/CN 目的 IP policy 可能不生效。", "next": "到「進階 > 進階維護」按修正設定，然後刷新 AI/CN IP 快取。"})
-    if (ai_mode == "ipsec" or cn_mode == "ipsec") and not ipsec_ok:
-        warnings.append({"title": "IPsec 未完全連線", "detail": "使用 IPsec 的 AI/CN profile 可能未能分流。", "next": "到「日常 > 上網測試」按測試 AI/CN IPsec；如帳密改過，到常用設定更新。"})
-    if conntrack >= 70:
-        warnings.append({"title": "Conntrack 使用率偏高", "detail": f"目前 {conntrack:.2f}%，大量設備使用時需要處理容量。", "next": "到「日常 > 流量趨勢」查看走勢，必要時擴容或調整 conntrack。"})
-    if cfg.get("ADGUARD_DNS_CACHE_MODE", "off") != "off":
-        warnings.append({"title": "AdGuard cache 被開啟", "detail": "建議由 SmartDNS 作唯一 DNS cache，避免 double-cache。", "next": "到常用設定的進階 config 將 ADGUARD_DNS_CACHE_MODE 設為 off。"})
-
-    profiles = [
-        {"name": "AI", "status": "正常" if cards[2]["state"] == "ok" else "需檢查", "state": cards[2]["state"], "egress": ai_mode, "ip_policy": "只 IPv4", "dns_policy": "AI SmartDNS 只回 A 記錄並寫入 ai4 nftset", "detail": "OpenAI / Claude / Meta 等 domain 使用此 profile。"},
-        {"name": "CN", "status": "正常" if cards[3]["state"] == "ok" else "需檢查", "state": cards[3]["state"], "egress": cn_mode, "ip_policy": "只 IPv4", "dns_policy": "CN SmartDNS 只回 A 記錄並寫入 cn4 nftset", "detail": "Youku / Bilibili / iQiyi 等視頻站使用此 profile。"},
-        {"name": "Default", "status": "正常" if health.get("status") == "healthy" else "需檢查", "state": "ok" if health.get("status") == "healthy" else "warn", "egress": "RouterOS", "ip_policy": "IPv4 + IPv6", "dns_policy": "Default SmartDNS 可回 A/AAAA", "detail": "不在 AI/CN 清單的網站走 default。"},
-    ]
-
-    dns = {
-        "adguard": "啟用" if adguard_ok else "異常",
-        "adguard_state": "ok" if adguard_ok else "bad",
-        "cache": "SmartDNS",
-        "cache_state": "ok" if cfg.get("ADGUARD_DNS_CACHE_MODE", "off") == "off" else "warn",
-    }
-    return {"cards": cards, "warnings": warnings, "profiles": profiles, "dns": dns}
+    overall = {'healthy': 'ok', 'degraded': 'warn', 'unhealthy': 'bad'}.get(health.get('status'), 'unknown')
+    if overall == 'ok' and not checks:
+        overall = 'unknown'
+    dns_states = [check_state('service-' + name) for name in ('AdGuardHome.service', 'smartdns.service')]
+    dns_state = 'bad' if 'bad' in dns_states else 'ok' if all(value == 'ok' for value in dns_states) else 'unknown'
+    cards = [{'label': '上網狀態', 'value': labels[overall], 'detail': '閘道健康快照', 'state': overall},
+             {'label': 'DNS 服務', 'value': labels[dns_state], 'detail': 'AdGuard Home / SmartDNS', 'state': dns_state}]
+    cards.extend({'label': item['name'] + ' 分流', 'value': item['status'], 'state': item['state'],
+                  'detail': item['egress'].upper()} for item in profiles)
+    warnings = [{'title': entry['name'].removeprefix('service-').replace('ai-', 'AI-', 1).replace('cn-', 'CN-', 1),
+                 'detail': entry.get('detail', ''), 'next': entry.get('recommended_action', '')}
+                for entry in checks.values() if entry.get('status') != 'ok']
+    if not warnings and overall != 'ok':
+        warnings.append({'title': labels[overall] + '健康資料', 'detail': '請刷新並核對資料時間。'})
+    dns = {'adguard': labels[dns_state], 'adguard_state': dns_state,
+           'cache': 'SmartDNS', 'cache_state': check_state('adguard-cache-policy')}
+    return {'cards': cards, 'warnings': warnings, 'profiles': profiles, 'dns': dns,
+            'sampled_at': health.get('sampled_at'), 'status': overall}
 
 def ops_health():
-    raw = shell_output([DNSCOMPLEX, "health", "--json"], 20)
-    try:
-        return json.loads(raw)
-    except json.JSONDecodeError:
-        return {"status": "unhealthy", "failure_reasons": [raw], "recommended_actions": ["run dnscomplex doctor"]}
+    if metrics_exporter is not None:
+        return metrics_exporter.current_health()
+    return {'status': 'unknown', 'checks': [], 'sampled_at': None}
 
 def latest_soak_summary():
     import glob
@@ -25312,6 +28151,67 @@ def latest_soak_summary():
         return {"ok": True, "latest": data}
     except Exception as exc:
         return {"ok": False, "latest": {"path": path, "error": str(exc)}}
+
+BUNDLE_DIR = Path('/var/lib/dnscomplex-web/support-bundles')
+BUNDLE_TTL = 86400
+BUNDLE_MAX_BYTES = 128 * 1024 * 1024
+BUNDLE_LOCK = threading.Lock()
+
+def open_support_bundle(key):
+    if not re.fullmatch(r'[a-f0-9]{32}', key):
+        raise FileNotFoundError('invalid bundle ID')
+    fd = os.open(BUNDLE_DIR / (key + '.tar.gz'), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077 or info.st_uid != os.geteuid()
+                or not 0 <= time.time() - info.st_mtime <= BUNDLE_TTL or not 0 < info.st_size <= BUNDLE_MAX_BYTES):
+            raise FileNotFoundError('bundle unavailable')
+        return os.fdopen(fd, 'rb')
+    except BaseException:
+        os.close(fd)
+        raise
+
+def create_support_bundle(include):
+    if include not in ('minimal', 'standard', 'full'):
+        return {'ok': False, 'output': '請選擇有效的診斷範圍。'}
+    if not BUNDLE_LOCK.acquire(blocking=False):
+        return {'ok': False, 'output': '已有診斷包正在產生。'}
+    try:
+        BUNDLE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+        info = BUNDLE_DIR.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o077 or info.st_uid != os.geteuid():
+            raise ValueError('support bundle directory is not private')
+        retained = 0
+        for index, path in enumerate(BUNDLE_DIR.iterdir()):
+            if index >= 128:
+                return {'ok': False, 'output': '請由管理員清理診斷包目錄。'}
+            if not re.fullmatch(r'[a-f0-9]{32}\.tar\.gz', path.name):
+                continue
+            file = path.lstat()
+            if not stat.S_ISREG(file.st_mode):
+                continue
+            if time.time() - file.st_mtime > BUNDLE_TTL:
+                path.unlink()
+            else:
+                retained += 1
+        if retained >= 32:
+            return {'ok': False, 'output': '未過期的診斷包已達上限。'}
+        key = secrets.token_hex(16)
+        path = BUNDLE_DIR / (key + '.tar.gz')
+        complete = False
+        try:
+            result = run([DNSCOMPLEX, 'support-bundle', '--include-logs', include, '--output', str(path)], 300)
+            if not result['ok'] or not path.is_file() or path.is_symlink() or path.stat().st_size > BUNDLE_MAX_BYTES:
+                return {'ok': False, 'output': '診斷包產生失敗或超出大小限制。'}
+            path.chmod(0o600)
+            complete = True
+            return {'ok': True, 'bundle_id': key, 'expires_in_seconds': BUNDLE_TTL,
+                    'output': '已產生遮罩後的診斷包。請在 24 小時內下載。'}
+        finally:
+            if not complete:
+                path.unlink(missing_ok=True)
+    finally:
+        BUNDLE_LOCK.release()
 
 class RequestInputError(Exception):
     def __init__(self, code, message):
@@ -25358,6 +28258,7 @@ class BoundedHTTPServer(ThreadingHTTPServer):
     max_requests = 16
     request_queue_size = 32
     daemon_threads = True
+    request_queue_size = 32
     def __init__(self, *args, **kwargs):
         self.slots = threading.BoundedSemaphore(self.max_requests)
         super().__init__(*args, **kwargs)
@@ -25394,6 +28295,26 @@ class Handler(BaseHTTPRequestHandler):
         finally: self.close_connection = True
     def parse_request(self):
         result = super().parse_request()
+        if result and getattr(self.server, "require_https_proxy", False):
+            local = ipaddress.ip_address(self.client_address[0]).is_loopback
+            tls = self.headers.get_all("X-Forwarded-Proto") == ["https"]
+            cfg = parse_config()
+            address = cfg.get("DNSCOMPLEX_WEB_LISTEN", "127.0.0.1")
+            port = int(cfg.get("DNSCOMPLEX_WEB_HTTPS_PORT", "8443"))
+            authority = address if port == 443 else f"{address}:{port}"
+            self.management_origin = "https://" + authority
+            if not local or not tls or self.headers.get_all("Host") != [authority]:
+                self.send_error(426, "Use the configured HTTPS management address")
+                return False
+            if self.command == "POST":
+                origin = self.headers.get_all("Origin")
+                auth_header = self.headers.get("Authorization", "")
+                is_api_client = origin is None and self.path.startswith("/api/") and (
+                    auth_header.startswith("Basic ") or self.path == '/api/gateways/report' and auth_header.startswith('Bearer '))
+                if origin != [self.management_origin] and not is_api_client:
+                    self.send_error(403, "Management requests must use the configured HTTPS origin")
+                    return False
+        if result and self.command != "POST": self.rfile.finish_input()
         if result and self.command != "POST" and not (
                 self.is_adguard_route() and self.command in ADGUARD_WRITE_METHODS):
             self.rfile.finish_input()
@@ -25418,15 +28339,24 @@ class Handler(BaseHTTPRequestHandler):
         try: return self.read_body_bytes(maximum).decode("utf-8")
         except UnicodeDecodeError: raise RequestInputError(400, "invalid UTF-8 body")
     def json_object(self, raw):
-        # Enforce the same nesting budget across Python decoder versions.
         depth = 0
-        for token in re.finditer(r'"(?:[^"\\]|\\.)*"|[\[\]{}]', raw, re.DOTALL):
-            char = token[0]
-            if char in ("[", "{"):
+        quoted = False
+        escaped = False
+        for character in raw:
+            if quoted:
+                if escaped:
+                    escaped = False
+                elif character == '\\':
+                    escaped = True
+                elif character == '"':
+                    quoted = False
+            elif character == '"':
+                quoted = True
+            elif character in '[{':
                 depth += 1
-                if depth > 128:
+                if depth > 64:
                     raise RequestInputError(400, "JSON nesting limit exceeded")
-            elif char in ("]", "}"):
+            elif character in ']}':
                 depth -= 1
         try: payload = json.loads(raw)
         except (ValueError, RecursionError): raise RequestInputError(400, "invalid JSON body")
@@ -25437,7 +28367,7 @@ class Handler(BaseHTTPRequestHandler):
         return
 
     def session_token(self, password):
-        return hashlib.sha256(("dnscomplex-web:" + password).encode("utf-8")).hexdigest()
+        return hashlib.sha256(("dnscomplex-web-tls:" + password).encode("utf-8")).hexdigest()
 
     def cookie_ok(self, password):
         cookie = self.headers.get("Cookie", "")
@@ -25446,7 +28376,7 @@ class Handler(BaseHTTPRequestHandler):
             if "=" not in item:
                 continue
             key, value = item.strip().split("=", 1)
-            if key == "dnscomplex_session" and value == expected:
+            if key == "dnscomplex_session" and value.isascii() and hmac.compare_digest(value, expected):
                 return True
         return False
 
@@ -25458,31 +28388,71 @@ class Handler(BaseHTTPRequestHandler):
             decoded = base64.b64decode(auth.split(" ", 1)[1]).decode("utf-8")
         except Exception:
             return False
-        supplied = decoded.split(":", 1)[1] if ":" in decoded else ""
-        return supplied == password
+        username, sep, supplied = decoded.partition(":")
+        return bool(sep) and username == "admin" and hmac.compare_digest(supplied.encode(), password.encode())
 
     def authed(self):
+        self.identities = identity_store()
+        if self.identities is not None and self.identities.has_users():
+            self.auth_token = self.session_cookie()
+            self.auth_user = self.identities.authenticate(self.auth_token)
+            return self.auth_user is not None
         cfg = parse_config()
         password = cfg.get("DNSCOMPLEX_WEB_PASSWORD", "")
         if not password:
             return False
         if self.cookie_ok(password):
             self._set_session_cookie = False
+            self.auth_user = {"username": "admin", "role": "admin", "profiles": []}
             return True
         if self.basic_ok(password):
             self._set_session_cookie = True
             self._session_password = password
+            self.auth_user = {"username": "admin", "role": "admin", "profiles": []}
             return True
         return False
 
+    def session_cookie(self):
+        tokens = [item.partition('=')[2] for item in self.headers.get('Cookie', '').split(';')
+                  if item.strip().partition('=')[0] == 'dnscomplex_session']
+        return tokens[0] if len(tokens) == 1 else None
+
+    def allowed(self, capability='read', profile=None):
+        user = self.auth_user
+        return (user['role'] == 'admin' or capability in ('read', 'diagnostics')
+                or capability == 'operate' and user['role'] == 'operator' and profile in user['profiles'])
+
+    def enforce(self, capability, profile=None):
+        if self.allowed(capability, profile):
+            return True
+        self.send_json({'ok': False, 'error': 'operation outside your role or profile scope'}, 403)
+        return False
+
+    def audit_submission(self, meta, action, payload, profile=None):
+        token = getattr(self, 'auth_token', None)
+        if not token:
+            return
+        meta.setdefault('request_id', secrets.token_hex(16))
+        meta['actor'] = self.auth_user['username']
+        self.identities.record_audit(token, meta['request_id'], action, profile=profile,
+                                     outcome='submitted', details={'changed_fields': list(payload)})
+
     def maybe_set_session_cookie(self):
+        token = getattr(self, '_named_session_token', None)
+        if token:
+            self.send_header('Set-Cookie', f'dnscomplex_session={token}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=3600')
+            return
         if getattr(self, "_set_session_cookie", False):
             token = self.session_token(getattr(self, "_session_password", ""))
-            self.send_header("Set-Cookie", f"dnscomplex_session={token}; Path=/; SameSite=Strict; HttpOnly")
+            self.send_header("Set-Cookie", f"dnscomplex_session={token}; Path=/; Secure; HttpOnly; SameSite=Strict")
 
     def require_auth(self):
-        if self.authed():
-            return True
+        try:
+            if self.authed():
+                return True
+        except (OSError, sqlite3.Error, ValueError):
+            self.send_json({'error': 'local authorization state unavailable'}, 503)
+            return False
         if self.path.startswith("/api/"):
             self.send_json({"error": "unauthorized"}, 401)
             return False
@@ -25657,6 +28627,18 @@ class Handler(BaseHTTPRequestHandler):
         else:
             parsed = urllib.parse.parse_qs(raw)
             payload = {key: values[0] if values else "" for key, values in parsed.items()}
+        identities = identity_store()
+        if identities is not None and identities.has_users():
+            session = identities.login(payload.get('username', ''), payload.get('password', ''))
+            if session:
+                self._named_session_token = session['token']
+                self.send_response(303)
+                self.send_header('Location', '/')
+                self.maybe_set_session_cookie()
+                self.end_headers()
+            else:
+                self.send_login_page('登入資料不正確', 401)
+            return
         if payload.get("username", "admin") == "admin" and payload.get("password", "") == password and password:
             self._set_session_cookie = True
             self._session_password = password
@@ -25667,11 +28649,13 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.send_login_page("登入資料不正確", 401)
 
-    def send_json(self, data, code=200):
+    def send_json(self, data, code=200, headers=None):
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
         self.send_header("content-type", "application/json; charset=utf-8")
         self.send_header("content-length", str(len(body)))
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.maybe_set_session_cookie()
         self.end_headers()
         self.wfile.write(body)
@@ -25696,7 +28680,57 @@ class Handler(BaseHTTPRequestHandler):
             return
         if not self.require_auth():
             return
+        if self.path == '/api/me':
+            self.send_json(self.auth_user)
+            return
+        if self.path == '/api/ops/timeline':
+            try:
+                actor = None if self.auth_user['role'] == 'admin' else self.auth_user['username']
+                self.send_json({'lan': lan_timeline(), **alert_summary(), 'recent_operations': operation_history(actor=actor)['operations']})
+            except (OSError, sqlite3.Error, ValueError, subprocess.SubprocessError):
+                self.send_json({'error': 'incident evidence unavailable'}, 503)
+            return
+        if self.path == '/api/gateways':
+            try:
+                self.send_json({'gateways': gateway_store().inventory()})
+            except (OSError, sqlite3.Error, ValueError):
+                self.send_json({'error': 'gateway registry unavailable'}, 503)
+            return
+        if self.path.startswith('/api/gateways/rollout/'):
+            if not self.enforce('manage_settings'):
+                return
+            if gateway_registry_module is None:
+                self.send_json({'error': 'gateway registry unavailable'}, 503)
+                return
+            try:
+                self.send_json(gateway_store().get_rollout(self.path.removeprefix('/api/gateways/rollout/')))
+            except gateway_registry_module.RegistryError:
+                self.send_json({'error': 'rollout unavailable'}, 404)
+            return
+        if self.path in ('/api/users', '/api/audit'):
+            capability = 'manage_users' if self.path == '/api/users' else 'read_audit'
+            if not self.enforce(capability):
+                return
+            token = getattr(self, 'auth_token', None)
+            if not token:
+                self.send_json({'error': '請先在本機 console 建立個人管理員帳號。'}, 409)
+                return
+            try:
+                if self.path == '/api/users':
+                    self.send_json({'users': self.identities.list_users(token)})
+                else:
+                    events = self.identities.list_audit(token, limit=50)
+                    phases = {item['operation_id']: item['phase'] for item in operation_history()['operations']}
+                    for item in events:
+                        if item.get('operation_id') in phases:
+                            item['operation_phase'] = phases[item['operation_id']]
+                    self.send_json({'events': events})
+            except (OSError, sqlite3.Error, ValueError, subprocess.SubprocessError):
+                self.send_json({'error': 'authorization or audit data unavailable'}, 503)
+            return
         if self.path.startswith("/api/purevpn/") and purevpn_web is not None:
+            if not self.enforce('manage_settings'):
+                return
             purevpn_web.dispatch(self)
             return
         if self.path == "/":
@@ -25707,12 +28741,52 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path.startswith("/api/operations/"):
             try:
-                result = operation_status(self.path[len("/api/operations/"):])
+                oid = self.path[len("/api/operations/"):]
+                if self.auth_user['role'] == 'admin':
+                    result = operation_status(oid)
+                else:
+                    result = operation_status(oid, actor=self.auth_user['username'])
                 self.send_json(result if result is not None else {"error":"not found"}, 200 if result is not None else 404)
             except (ValueError, OSError, subprocess.SubprocessError):
                 self.send_json({"error":"operation status unavailable"},503)
             return
+        if self.path == "/api/operations":
+            try:
+                actor = None if self.auth_user['role'] == 'admin' else self.auth_user['username']
+                self.send_json(operation_history(actor=actor))
+            except (ValueError, OSError, subprocess.SubprocessError):
+                self.send_json({"error": "operation history unavailable"}, 503)
+            return
+        if self.path.startswith("/api/support-bundle/"):
+            if not self.enforce('download_support'):
+                return
+            key = self.path.removeprefix("/api/support-bundle/")
+            try:
+                stream = open_support_bundle(key)
+            except OSError:
+                self.send_json({"error": "bundle unavailable or expired"}, 404)
+                return
+            with stream:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/gzip")
+                self.send_header("Content-Disposition", f'attachment; filename="dnscomplex-support-{key[:8]}.tar.gz"')
+                self.send_header("Content-Length", str(os.fstat(stream.fileno()).st_size))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                end = time.monotonic() + 30
+                while chunk := stream.read(65536):
+                    remaining = end - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self.connection.settimeout(remaining)
+                    try:
+                        self.wfile.write(chunk)
+                    except (TimeoutError, ConnectionError):
+                        break
+            return
         if self.path == "/api/status":
+            if not self.enforce('manage_settings'):
+                return
             summary = "\n".join([
                 shell_output([DNSCOMPLEX, "status"], 20),
                 smartdns_diagnostics(),
@@ -25725,13 +28799,33 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"services": [service_state(s) for s in SERVICES], "summary": summary})
             return
         if self.path == "/api/config":
-            self.send_json(safe_config())
+            if not self.enforce('manage_settings'):
+                return
+            try:
+                revision = config_revision()
+                data = safe_config()
+                if config_revision() != revision:
+                    self.send_json({"error": "configuration changed while reading"}, 503)
+                    return
+            except (OSError, ValueError):
+                self.send_json({"error": "configuration unavailable"}, 503)
+                return
+            self.send_json(data, headers={"ETag": revision, "Cache-Control": "no-store"})
             return
         if self.path == "/api/ui/summary":
-            self.send_json(ui_summary())
+            data = ui_summary()
+            if self.auth_user['role'] != 'admin':
+                for row in data['profiles'] + data['warnings']:
+                    row['detail'] = redact_text(row.get('detail', ''))
+            self.send_json(data)
             return
         if self.path == "/api/ops/health":
-            self.send_json(ops_health())
+            health = ops_health()
+            if self.auth_user['role'] != 'admin':
+                health = {**{key: health.get(key) for key in ('status', 'sampled_at', 'maintenance', 'profiles')},
+                          'checks': [{key: item.get(key, '') for key in ('name', 'status', 'recommended_action')}
+                                     for item in health.get('checks', [])]}
+            self.send_json(health)
             return
         if self.path == "/api/ops/soak/status":
             self.send_json(latest_soak_summary())
@@ -25740,20 +28834,28 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(wizard_schema())
             return
         if self.path == "/api/update/status":
-            self.send_json(update_status())
+            result = update_status()
+            if self.auth_user['role'] != 'admin':
+                result = {key: result[key] for key in ('channel', 'pinned_version', 'github_release_policy')}
+            self.send_json(result)
             return
-        if self.path.startswith("/api/trace-domain"):
-            query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        if urllib.parse.urlsplit(self.path).path == "/api/trace-domain":
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             domain = (query.get("domain") or [""])[0]
             if not domain:
                 self.send_json({"ok": False, "output": "missing domain"}, 400)
                 return
-            self.send_json(run([DNSCOMPLEX, "trace-domain", domain], 120))
+            result = run([DNSCOMPLEX, "trace-domain", domain], 15)
+            if self.auth_user['role'] != 'admin':
+                result['output'] = redact_text(result.get('output', ''))
+            self.send_json(result)
             return
         if self.path == "/api/domains":
             self.send_json(domains_model())
             return
         if self.path == "/api/traffic":
+            if not self.enforce('manage_settings'):
+                return
             text = "\n".join([
                 "## ipsec links",
                 shell_output(["ip", "-s", "link", "show", "ipsec-ai"], 10),
@@ -25766,7 +28868,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"text": text[-20000:]})
             return
         if self.path == "/api/connections":
-            self.send_json({"connections": active_connections()})
+            if not self.enforce('manage_settings'):
+                return
+            self.send_json(active_connections())
             return
         if self.path == "/api/metrics/current":
             self.send_json(metrics_current())
@@ -25780,22 +28884,132 @@ class Handler(BaseHTTPRequestHandler):
         if self.is_adguard_route():
             self.proxy_adguard()
             return
+        if self.path == '/api/gateways/report':
+            auth = self.headers.get_all('Authorization')
+            if (gateway_registry_module is None or not auth or len(auth) != 1 or
+                    not auth[0].startswith('Bearer ')):
+                self.send_json({'error': 'enrolled gateway credential required'}, 401)
+                return
+            try:
+                self.send_json(gateway_store().record_snapshot(auth[0][7:], self.read_json()))
+            except gateway_registry_module.Unauthorized:
+                self.send_json({'error': 'enrolled gateway credential rejected'}, 401)
+            except gateway_registry_module.RegistryError:
+                self.send_json({'error': 'gateway evidence rejected'}, 400)
+            except RequestInputError as exc:
+                self.input_error(exc)
+            except (OSError, sqlite3.Error, ValueError):
+                self.send_json({'error': 'gateway registry unavailable'}, 503)
+            return
         if self.path == "/login":
             try: self.handle_login()
             except RequestInputError as exc: self.input_error(exc)
+            except (OSError, sqlite3.Error, ValueError): self.send_json({'error': 'local login unavailable'}, 503)
             return
         if not self.require_auth():
             return
         try:
             if self.path.startswith("/api/purevpn/") and purevpn_web is not None:
+                if not self.enforce('manage_settings'):
+                    return
                 purevpn_web.dispatch(self)
                 return
+            if self.path == '/logout':
+                if getattr(self, 'auth_token', None):
+                    self.identities.logout(self.auth_token)
+                self.send_response(204)
+                self.send_header('Set-Cookie', 'dnscomplex_session=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0')
+                self.end_headers()
+                return
             payload = self.read_json()
+            if self.path == '/api/ops/lan-sample':
+                if self.enforce('manage_settings'):
+                    try:
+                        self.send_json({'ok': True, 'sample': record_lan_event(payload)})
+                    except ValueError as exc:
+                        self.send_json({'ok': False, 'output': str(exc)}, 400)
+                return
+            if self.path in ('/api/gateways', '/api/gateways/rollout'):
+                if not self.enforce('manage_settings'):
+                    return
+                if gateway_registry_module is None:
+                    self.send_json({'error': 'gateway registry unavailable'}, 503)
+                    return
+                registry = gateway_store()
+                try:
+                    if self.path.endswith('/rollout'):
+                        result = registry.enqueue_rollout(payload.get('operation_id'), payload.get('candidate_id'),
+                                                          payload.get('targets'), payload.get('approved_agents'))
+                    elif payload.get('action') == 'configure':
+                        result = registry.configure_gateway(payload.get('site'), payload.get('gateway'), payload.get('role', 'unknown'))
+                    elif payload.get('action') == 'enroll':
+                        result = registry.provision_agent(payload.get('site'), payload.get('gateway'))
+                    elif payload.get('action') == 'revoke':
+                        result = registry.revoke_agent(payload.get('agent_id'))
+                    else:
+                        raise gateway_registry_module.ValidationError('invalid gateway operation')
+                    self.send_json(result, headers={'Cache-Control': 'no-store'})
+                except gateway_registry_module.RegistryError as exc:
+                    self.send_json({'error': str(exc)}, 400)
+                return
+            if self.path == '/api/users':
+                if not self.enforce('manage_users'):
+                    return
+                token = getattr(self, 'auth_token', None)
+                if not token:
+                    self.send_json({'error': '請先在本機 console 建立個人管理員帳號。'}, 409)
+                    return
+                username = payload.get('username')
+                command = payload.get('action')
+                try:
+                    if command == 'create':
+                        self.identities.create_user(token, username, payload.get('password'), payload.get('role'), payload.get('profiles', []))
+                    elif command == 'update':
+                        fields = {key: payload[key] for key in ('password', 'role', 'profiles', 'disabled') if key in payload}
+                        self.identities.update_user(token, username, **fields)
+                    elif command == 'delete':
+                        self.identities.delete_user(token, username)
+                    else:
+                        raise ValueError('invalid account action')
+                except ValueError:
+                    self.send_json({'ok':False, 'output':'帳號資料無效，或變更會移除最後一位啟用的管理員。'}, 400)
+                    return
+                self.send_json({'ok': True, 'output': '已更新帳號。'})
+                return
+            if self.path == '/api/rules/preview':
+                if self.enforce('operate', payload.get('profile')):
+                    self.send_json(preview_rules(payload))
+                return
             action = OPERATION_PATHS.get(self.path)
             if self.path == "/api/action" and payload.get("action") in PERSISTENT_ACTIONS:
                 action = payload["action"]
             if action:
-                self.send_json(operation_submit(action,payload),202)
+                metadata = {}
+                ids = self.headers.get_all("Idempotency-Key")
+                revisions = self.headers.get_all("If-Match")
+                if ids is not None:
+                    if len(ids) != 1 or not re.fullmatch(r"[a-f0-9]{32}", ids[0]):
+                        self.send_json({"error": "invalid request ID"}, 400)
+                        return
+                    metadata["request_id"] = ids[0]
+                if action in ("config", "wizard-apply", "egress-apply", "rules-domain", "rules-geosite") and revisions is not None:
+                    if len(revisions) != 1 or not re.fullmatch(r'"[a-f0-9]{64}"', revisions[0]):
+                        self.send_json({"error": "invalid configuration version"}, 400)
+                        return
+                    metadata["if_match"] = revisions[0]
+                profile = payload.get('profile') if action in ('egress-apply', 'rules-domain', 'rules-geosite', 'set-egress', 'add-domain', 'remove-domain') else None
+                if not self.enforce('operate', profile):
+                    return
+                if action == 'set-web-password' and getattr(self, 'auth_token', None):
+                    self.send_json({'ok':False, 'output':'此系統已使用個人帳號，請在帳號設定內改密碼。'}, 409)
+                    return
+                self.audit_submission(metadata, action, payload, profile)
+                self.send_json(operation_submit(action, payload, **metadata), 202)
+                return
+            diagnostic = self.path == '/api/egress/test' or (self.path == '/api/action' and payload.get('action') in (
+                'test', 'doctor', 'test-dns', 'test-ipsec', 'test-xray', 'trace-domain', 'test-local-name'))
+            capability = 'download_support' if self.path == '/api/support-bundle' else 'diagnostics' if diagnostic else 'manage_settings'
+            if not self.enforce(capability):
                 return
             if self.path == "/api/config":
                 result = write_config(payload)
@@ -25817,10 +29031,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(result)
                 return
             if self.path == "/api/support-bundle":
-                include_logs = payload.get("include_logs", "standard")
-                result = run([DNSCOMPLEX, "support-bundle", "--include-logs", include_logs], 300)
-                result["output"] = redact_text(result.get("output", ""))
-                self.send_json(result)
+                self.send_json(create_support_bundle(payload.get("include_logs", "minimal")))
                 return
             if self.path == "/api/ops/soak/run":
                 try: validate_soak_limits(payload.get("duration", "1m"), payload.get("clients", 50), payload.get("dns_qps", 20))
@@ -25851,7 +29062,10 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json(result)
                     return
                 if action in {"test", "fix", "doctor", "test-dns", "test-ipsec", "update-geosite", "backup", "mss-calibrate"}:
-                    self.send_json(run([DNSCOMPLEX, action], 600))
+                    result = run([DNSCOMPLEX, action], 600)
+                    if self.auth_user['role'] != 'admin':
+                        result['output'] = redact_text(result.get('output', ''))
+                    self.send_json(result)
                     return
                 if action == "test-xray":
                     profile = payload.get("profile", "")
@@ -25866,7 +29080,10 @@ class Handler(BaseHTTPRequestHandler):
                     if not value:
                         self.send_json({"ok": False, "output": "missing domain"}, 400)
                         return
-                    self.send_json(run([DNSCOMPLEX, "trace-domain", value], 120))
+                    result = run([DNSCOMPLEX, "trace-domain", value], 15)
+                    if self.auth_user['role'] != 'admin':
+                        result['output'] = redact_text(result.get('output', ''))
+                    self.send_json(result)
                     return
                 if action in {"add-domain", "remove-domain"}:
                     profile = payload.get("profile", "")
@@ -25931,22 +29148,988 @@ class Handler(BaseHTTPRequestHandler):
             self.input_error(exc)
         except OperationConflict:
             self.send_json({"ok":False,"error_code":"BUSY","output":"Operation busy or recovery pending; no automatic retry."},409)
+        except ConfigPrecondition:
+            self.send_json({"ok": False, "error_code": "CONFIG_CHANGED", "output": "設定有變更，請刷新後核對。"}, 412)
         except Exception as exc:
             self.send_json({"ok": False, "output": str(exc)}, 500)
 
 def main():
     subprocess.run([sys.executable,OPERATION_HELPER,"resume"],timeout=20,check=False)
     cfg = parse_config()
-    listen = cfg.get("DNSCOMPLEX_WEB_LISTEN", "127.0.0.1")
+    listen = "127.0.0.1"
     port = int(cfg.get("DNSCOMPLEX_WEB_PORT", "8088"))
     server = BoundedHTTPServer((listen, port), Handler)
-    print(f"dnscomplex-web listening on http://{listen}:{port}", flush=True)
+    server.require_https_proxy = True
+    print(f"dnscomplex-web private upstream listening on {listen}:{port}", flush=True)
     server.serve_forever()
 
 if __name__ == "__main__":
     main()
 PY
   chmod_target 0755 /usr/local/lib/dnscomplex-web/app.py
+
+  write_file /usr/local/lib/dnscomplex-web/web_identity.py <<'WEB_IDENTITY'
+"""Private local identities for the management HTTP service.
+
+Pass the opaque cookie token to every privileged method. ``authorize`` returns
+only public user fields. Its read capabilities require the HTTP layer to redact
+configuration/diagnostics; ``operate`` requires an explicit operator profile.
+No method starts processes, contacts a network, or accepts transport credentials.
+"""
+from contextlib import contextmanager
+import getpass
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import sqlite3
+import stat
+import threading
+import time
+
+CAP_READ = 'read'
+CAP_DIAGNOSTICS = 'diagnostics'
+CAP_OPERATE = 'operate'
+CAP_MANAGE_USERS = 'manage_users'
+CAP_MANAGE_SETTINGS = 'manage_settings'
+CAP_DOWNLOAD_SUPPORT = 'download_support'
+CAP_READ_AUDIT = 'read_audit'
+CAPABILITIES = frozenset((CAP_READ, CAP_DIAGNOSTICS, CAP_OPERATE, CAP_MANAGE_USERS,
+                          CAP_MANAGE_SETTINGS, CAP_DOWNLOAD_SUPPORT, CAP_READ_AUDIT))
+ROLES = frozenset(('viewer', 'operator', 'admin'))
+PROFILES = frozenset(('ai', 'cn', 'default'))
+AUDIT_RETENTION_SECONDS = 90 * 86400
+MAX_USERS = 1000
+MAX_USER_SESSIONS = 20
+_HASH_SLOTS = threading.BoundedSemaphore(2)
+_HASH_PREFIX = 'scrypt$32768$8$3$'
+_DUMMY_HASH = _HASH_PREFIX + '00'*16 + '$' + '00'*32
+_ACTIONS = frozenset((
+    'config', 'wizard-apply', 'egress-apply', 'domain-batch', 'set-xray-uri',
+    'set-xray-json', 'rules-domain', 'rules-geosite', 'fix', 'refresh-nftsets',
+    'refresh-cn-overrides', 'update-geosite', 'mss-calibrate', 'set-egress',
+    'set-socks', 'set-ipsec', 'set-web-password', 'set-local-host',
+    'set-update-time', 'add-domain', 'remove-domain', 'test-xray', 'restore',
+    'backup', 'support-bundle', 'system-update', 'update-software', 'soak'))
+_OUTCOMES = frozenset(('submitted', 'queued', 'preparing', 'applying', 'running',
+                       'committed', 'rolled-back', 'recovery-required', 'succeeded',
+                       'failed', 'denied', 'cancelled', 'completed', 'unknown'))
+
+
+class IdentityError(ValueError):
+    """Invalid input, unsafe local storage or a protected account transition."""
+
+
+class AccessDenied(IdentityError):
+    """The session is absent/expired or lacks the requested capability."""
+
+
+def _password(value, creating=False):
+    if not isinstance(value, str):
+        raise IdentityError('invalid password')
+    try:
+        encoded = value.encode('utf-8')
+    except UnicodeError as exc:
+        raise IdentityError('invalid password') from exc
+    if len(encoded) > 1024 or (creating and len(value) < 8):
+        raise IdentityError('password must contain at least 8 characters and at most 1024 UTF-8 bytes')
+    return encoded
+
+
+def _derive(password, salt):
+    if not _HASH_SLOTS.acquire(timeout=2):
+        raise IdentityError('password hashing capacity is busy')
+    try:
+        # Fixed parameters prevent a stored or supplied record from selecting
+        # arbitrary work. Two in-flight hashes cap process memory at 128 MiB.
+        return hashlib.scrypt(password, salt=salt, n=32768, r=8, p=3,
+                              maxmem=64*1024*1024, dklen=32)
+    finally:
+        _HASH_SLOTS.release()
+
+
+def hash_password(password):
+    encoded = _password(password, creating=True)
+    salt = secrets.token_bytes(16)
+    return _HASH_PREFIX + salt.hex() + '$' + _derive(encoded, salt).hex()
+
+
+def verify_password(password, encoded):
+    try:
+        password = _password(password)
+        if not isinstance(encoded, str) or not re.fullmatch(
+                r'scrypt\$32768\$8\$3\$[a-f0-9]{32}\$[a-f0-9]{64}', encoded):
+            return False
+        _, _, _, _, salt, digest = encoded.split('$')
+        return hmac.compare_digest(_derive(password, bytes.fromhex(salt)), bytes.fromhex(digest))
+    except (IdentityError, ValueError):
+        return False
+
+
+def _username(value):
+    if not isinstance(value, str) or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_.-]{0,31}', value):
+        raise IdentityError('invalid username')
+    return value.lower()
+
+
+def _role_scopes(role, profiles):
+    if not isinstance(role, str) or role not in ROLES or not isinstance(profiles, (list, tuple)):
+        raise IdentityError('invalid role or profile scope')
+    if any(not isinstance(profile, str) or profile not in PROFILES for profile in profiles):
+        raise IdentityError('invalid profile scope')
+    profiles = sorted(set(profiles))
+    if (role == 'operator' and not profiles) or (role != 'operator' and profiles):
+        raise IdentityError('operators require explicit profile scopes; other roles have no stored scopes')
+    return role, profiles
+
+
+def _token_digest(token):
+    if not isinstance(token, str) or not re.fullmatch(r'[A-Za-z0-9_-]{43}', token):
+        return None
+    return hashlib.sha256(token.encode('ascii')).hexdigest()
+
+
+def _public(row):
+    return {'username': row['username'], 'role': row['role'],
+            'profiles': json.loads(row['profiles']), 'disabled': bool(row['disabled'])}
+
+
+class IdentityStore:
+    def __init__(self, db_path, *, session_ttl=3600, clock=time.time):
+        if isinstance(session_ttl, bool) or not isinstance(session_ttl, int) or not 1 <= session_ttl <= 3600:
+            raise IdentityError('session TTL must be between 1 and 3600 seconds')
+        self.path = Path(db_path).absolute()
+        self.session_ttl = session_ttl
+        self.clock = clock
+        if self.path.parent.is_symlink():
+            raise IdentityError('unsafe identity directory')
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self._private(self.path.parent, directory=True)
+        try:
+            fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        except FileExistsError:
+            pass
+        else:
+            os.close(fd)
+        self._private(self.path)
+        with self._db(write=True) as db:
+            version = db.execute('PRAGMA user_version').fetchone()[0]
+            if version not in (0, 1):
+                raise IdentityError('unsupported identity schema')
+            for statement in (
+                "CREATE TABLE IF NOT EXISTS users (username TEXT PRIMARY KEY, password_hash TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('viewer','operator','admin')), profiles TEXT NOT NULL, disabled INTEGER NOT NULL DEFAULT 0 CHECK(disabled IN (0,1)), created_at REAL NOT NULL)",
+                'CREATE TABLE IF NOT EXISTS sessions (digest TEXT PRIMARY KEY, username TEXT NOT NULL REFERENCES users(username) ON DELETE CASCADE, created_at REAL NOT NULL, expires_at REAL NOT NULL)',
+                'CREATE INDEX IF NOT EXISTS sessions_user ON sessions(username, created_at)',
+                'CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY AUTOINCREMENT, sampled_at REAL NOT NULL, actor TEXT NOT NULL, operation_id TEXT, action TEXT NOT NULL, profile TEXT, outcome TEXT NOT NULL, details TEXT NOT NULL)',
+                'CREATE INDEX IF NOT EXISTS audit_operation ON audit(operation_id, id)',
+                'CREATE INDEX IF NOT EXISTS audit_time ON audit(sampled_at)',
+            ):
+                db.execute(statement)
+            db.execute('PRAGMA user_version=1')
+            self._prune(db)
+
+    @staticmethod
+    def _private(path, directory=False):
+        info = path.lstat()
+        expected = stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)
+        if (not expected or info.st_uid != os.geteuid() or info.st_mode & 0o077
+                or (not directory and info.st_nlink != 1)):
+            raise IdentityError('identity files must be private and owned by the current service user')
+
+    @contextmanager
+    def _db(self, write=False):
+        self._private(self.path.parent, directory=True)
+        self._private(self.path)
+        db = sqlite3.connect(self.path.as_uri() + '?mode=rw', uri=True,
+                             timeout=5, isolation_level=None)
+        db.row_factory = sqlite3.Row
+        try:
+            db.execute('PRAGMA foreign_keys=ON')
+            db.execute('PRAGMA secure_delete=ON')
+            db.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
+            yield db
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+    def _prune(self, db):
+        now = self.clock()
+        db.execute('DELETE FROM sessions WHERE expires_at<=?', (now,))
+        db.execute('DELETE FROM audit WHERE sampled_at<=?', (now-AUDIT_RETENTION_SECONDS,))
+
+    def has_users(self):
+        with self._db() as db:
+            return db.execute('SELECT 1 FROM users LIMIT 1').fetchone() is not None
+
+    def is_initialized(self):
+        """Existing users permanently disable the HTTP legacy-admin bootstrap."""
+        return self.has_users()
+
+    def _session(self, db, token):
+        digest = _token_digest(token)
+        if digest is None:
+            return None
+        row = db.execute('SELECT users.* FROM sessions JOIN users USING(username) WHERE digest=? AND expires_at>? AND disabled=0',
+                         (digest, self.clock())).fetchone()
+        return _public(row) if row else None
+
+    def _authorize(self, db, token, capability, profile=None):
+        user = self._session(db, token)
+        if (not user or not isinstance(capability, str) or capability not in CAPABILITIES
+                or (profile is not None and (not isinstance(profile, str) or profile not in PROFILES))):
+            raise AccessDenied('session or capability is not authorized')
+        if user['role'] == 'admin' or capability in (CAP_READ, CAP_DIAGNOSTICS):
+            return user
+        if capability == CAP_OPERATE and user['role'] == 'operator' and profile in user['profiles']:
+            return user
+        raise AccessDenied('role or profile scope is not authorized')
+
+    def authenticate(self, token):
+        with self._db() as db:
+            return self._session(db, token)
+
+    def authorize(self, token, capability, profile=None):
+        with self._db() as db:
+            return self._authorize(db, token, capability, profile)
+
+    def _audit(self, db, actor, action, *, operation_id=None, profile=None, outcome='succeeded', details=None):
+        db.execute('INSERT INTO audit(sampled_at,actor,operation_id,action,profile,outcome,details) VALUES(?,?,?,?,?,?,?)',
+                   (self.clock(), actor, operation_id, action, profile, outcome,
+                    json.dumps(details or {}, separators=(',', ':'))))
+
+    def bootstrap_admin(self, username, password, *, console=False):
+        """Trusted local console only; the caller must never expose this as an API route."""
+        if console is not True:
+            raise AccessDenied('initial administrator requires the local console')
+        username = _username(username)
+        digest = hash_password(password)
+        with self._db(write=True) as db:
+            if db.execute('SELECT 1 FROM users LIMIT 1').fetchone():
+                raise IdentityError('identity store is already initialized')
+            db.execute("INSERT INTO users VALUES(?,?,?,'[]',0,?)", (username, digest, 'admin', self.clock()))
+            self._audit(db, username, 'bootstrap')
+        return {'username': username, 'role': 'admin', 'profiles': [], 'disabled': False}
+
+    def reset_password_from_console(self, username, password, *, console=False):
+        """Recover an existing active local account, without any legacy credential flow."""
+        if console is not True:
+            raise AccessDenied('password recovery requires the local console')
+        username = _username(username)
+        with self._db() as db:
+            user = db.execute('SELECT * FROM users WHERE username=? AND disabled=0', (username,)).fetchone()
+            if not user:
+                raise IdentityError('password recovery requires an existing active account')
+        digest = hash_password(password)
+        with self._db(write=True) as db:
+            # Recheck after hashing: a concurrent disable/delete must not be undone.
+            user = db.execute('SELECT * FROM users WHERE username=? AND disabled=0', (username,)).fetchone()
+            if not user:
+                raise IdentityError('password recovery requires an existing active account')
+            db.execute('UPDATE users SET password_hash=? WHERE username=?', (digest, username))
+            db.execute('DELETE FROM sessions WHERE username=?', (username,))
+            self._prune(db)
+            self._audit(db, 'console:'+str(os.geteuid()), 'console-password-reset',
+                        details={'target_username': username, 'changed_fields': ['password']})
+            return _public(user)
+
+    def login(self, username, password):
+        try:
+            username = _username(username)
+        except IdentityError:
+            return None
+        with self._db() as db:
+            row = db.execute('SELECT * FROM users WHERE username=?', (username,)).fetchone()
+        checked_hash = row['password_hash'] if row else _DUMMY_HASH
+        if not verify_password(password, checked_hash) or not row or row['disabled']:
+            return None
+        token = secrets.token_urlsafe(32)
+        now = self.clock()
+        with self._db(write=True) as db:
+            current = db.execute('SELECT * FROM users WHERE username=?', (username,)).fetchone()
+            if not current or current['disabled'] or current['password_hash'] != checked_hash:
+                return None
+            self._prune(db)
+            db.execute('DELETE FROM sessions WHERE username=? AND digest NOT IN (SELECT digest FROM sessions WHERE username=? ORDER BY created_at DESC, rowid DESC LIMIT ?)',
+                       (username, username, MAX_USER_SESSIONS-1))
+            db.execute('INSERT INTO sessions VALUES(?,?,?,?)', (_token_digest(token), username, now, now+self.session_ttl))
+            self._audit(db, username, 'login')
+            return {'token': token, 'expires_at': now+self.session_ttl, 'user': _public(current)}
+
+    def logout(self, token):
+        digest = _token_digest(token)
+        if digest is None:
+            return False
+        with self._db(write=True) as db:
+            user = self._session(db, token)
+            deleted = db.execute('DELETE FROM sessions WHERE digest=?', (digest,)).rowcount
+            if user:
+                self._audit(db, user['username'], 'logout')
+            return bool(deleted)
+
+    def list_users(self, token):
+        with self._db() as db:
+            self._authorize(db, token, CAP_MANAGE_USERS)
+            return [_public(row) for row in db.execute('SELECT * FROM users ORDER BY username LIMIT ?', (MAX_USERS,))]
+
+    def create_user(self, token, username, password, role, profiles=()):
+        username = _username(username)
+        role, profiles = _role_scopes(role, profiles)
+        # Reject before spending password-hash work on unauthorized requests.
+        self.authorize(token, CAP_MANAGE_USERS)
+        digest = hash_password(password)
+        with self._db(write=True) as db:
+            actor = self._authorize(db, token, CAP_MANAGE_USERS)
+            if db.execute('SELECT count(*) FROM users').fetchone()[0] >= MAX_USERS:
+                raise IdentityError('local account limit reached')
+            try:
+                db.execute('INSERT INTO users VALUES(?,?,?,?,0,?)',
+                           (username, digest, role, json.dumps(profiles), self.clock()))
+            except sqlite3.IntegrityError as exc:
+                raise IdentityError('username already exists') from exc
+            self._prune(db)
+            self._audit(db, actor['username'], 'user-create', details={'target_username': username, 'role': role})
+            return _public(db.execute('SELECT * FROM users WHERE username=?', (username,)).fetchone())
+
+    def _last_admin(self, db, user):
+        if user['role'] == 'admin' and not user['disabled']:
+            count = db.execute("SELECT count(*) FROM users WHERE role='admin' AND disabled=0").fetchone()[0]
+            if count <= 1:
+                raise IdentityError('the last enabled administrator must remain available')
+
+    def update_user(self, token, username, *, password=None, role=None, profiles=None, disabled=None):
+        username = _username(username)
+        self.authorize(token, CAP_MANAGE_USERS)
+        digest = hash_password(password) if password is not None else None
+        if disabled is not None and not isinstance(disabled, bool):
+            raise IdentityError('disabled must be a boolean')
+        with self._db(write=True) as db:
+            actor = self._authorize(db, token, CAP_MANAGE_USERS)
+            user = db.execute('SELECT * FROM users WHERE username=?', (username,)).fetchone()
+            if not user:
+                raise IdentityError('unknown user')
+            next_role = role if role is not None else user['role']
+            next_profiles = profiles if profiles is not None else (json.loads(user['profiles']) if next_role == 'operator' else [])
+            next_role, next_profiles = _role_scopes(next_role, next_profiles)
+            next_disabled = bool(user['disabled']) if disabled is None else disabled
+            if next_role != 'admin' or next_disabled:
+                self._last_admin(db, user)
+            db.execute('UPDATE users SET password_hash=?,role=?,profiles=?,disabled=? WHERE username=?',
+                       (digest or user['password_hash'], next_role, json.dumps(next_profiles), int(next_disabled), username))
+            db.execute('DELETE FROM sessions WHERE username=?', (username,))
+            self._prune(db)
+            self._audit(db, actor['username'], 'user-update', details={'target_username': username,
+                        'changed_fields': [key for key, value in (('password', password), ('role', role), ('profiles', profiles), ('disabled', disabled)) if value is not None]})
+            return _public(db.execute('SELECT * FROM users WHERE username=?', (username,)).fetchone())
+
+    def delete_user(self, token, username):
+        username = _username(username)
+        with self._db(write=True) as db:
+            actor = self._authorize(db, token, CAP_MANAGE_USERS)
+            user = db.execute('SELECT * FROM users WHERE username=?', (username,)).fetchone()
+            if not user:
+                raise IdentityError('unknown user')
+            self._last_admin(db, user)
+            db.execute('DELETE FROM users WHERE username=?', (username,))
+            self._prune(db)
+            self._audit(db, actor['username'], 'user-delete', details={'target_username': username})
+
+    def record_audit(self, token, operation_id, action, *, profile=None, outcome='queued', details=None):
+        """Record submission, without payload values; operation ID joins later results."""
+        if (not isinstance(operation_id, str) or not re.fullmatch('[a-f0-9]{32}', operation_id)
+                or not isinstance(action, str) or action not in _ACTIONS
+                or not isinstance(outcome, str) or outcome not in _OUTCOMES):
+            raise IdentityError('invalid audit identifiers or outcome')
+        safe = {}
+        if isinstance(details, dict):
+            fields = details.get('changed_fields')
+            if isinstance(fields, list):
+                safe['changed_fields'] = sorted(set(value for value in fields[:128]
+                    if isinstance(value, str) and re.fullmatch('[A-Za-z_][A-Za-z0-9_.-]{0,63}', value)))
+        with self._db(write=True) as db:
+            actor = self._authorize(db, token, CAP_OPERATE, profile)
+            self._prune(db)
+            self._audit(db, actor['username'], action, operation_id=operation_id, profile=profile,
+                        outcome=outcome, details=safe)
+            return db.execute('SELECT last_insert_rowid()').fetchone()[0]
+
+    def list_audit(self, token, *, operation_id=None, limit=100, before_id=None):
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 1000:
+            raise IdentityError('audit query limit must be between 1 and 1000')
+        if operation_id is not None and (not isinstance(operation_id, str) or not re.fullmatch('[a-f0-9]{32}', operation_id)):
+            raise IdentityError('invalid operation ID')
+        if before_id is not None and (isinstance(before_id, bool) or not isinstance(before_id, int) or before_id < 1):
+            raise IdentityError('invalid audit cursor')
+        with self._db(write=True) as db:
+            self._authorize(db, token, CAP_READ_AUDIT)
+            self._prune(db)
+            conditions, params = [], []
+            if operation_id is not None:
+                conditions.append('operation_id=?'); params.append(operation_id)
+            if before_id is not None:
+                conditions.append('id<?'); params.append(before_id)
+            query = 'SELECT * FROM audit' + (' WHERE ' + ' AND '.join(conditions) if conditions else '')
+            rows = db.execute(query+' ORDER BY id DESC LIMIT ?', (*params, limit))
+            return [{**dict(row), 'details': json.loads(row['details'])} for row in rows]
+
+
+def main():
+    """Bootstrap/recovery reads its password from the local terminal only."""
+    import argparse
+    parser = argparse.ArgumentParser(description='Bootstrap or recover a local dnscomplex account')
+    parser.add_argument('--db', required=True, type=Path)
+    parser.add_argument('--username', default='admin')
+    parser.add_argument('--reset-password', action='store_true',
+                        help='reset an existing active account instead of bootstrapping')
+    args = parser.parse_args()
+    if not os.isatty(0) or not os.isatty(2):
+        parser.error('bootstrap and password recovery require a local terminal')
+    password = getpass.getpass('New account password: ')
+    if not hmac.compare_digest(password.encode('utf-8'), getpass.getpass('Confirm password: ').encode('utf-8')):
+        parser.error('passwords do not match')
+    try:
+        store = IdentityStore(args.db)
+        if args.reset_password:
+            store.reset_password_from_console(args.username, password, console=True)
+        else:
+            store.bootstrap_admin(args.username, password, console=True)
+    except IdentityError as exc:
+        parser.error(str(exc))
+    print('Account password reset; all sessions revoked.' if args.reset_password else 'Initial administrator created.')
+
+
+if __name__ == '__main__':
+    main()
+WEB_IDENTITY
+  chmod_target 0755 /usr/local/lib/dnscomplex-web/web_identity.py
+
+  write_file /usr/local/lib/dnscomplex-web/gateway_registry.py <<'GATEWAY_REGISTRY'
+#!/usr/bin/env python3
+"""Private local gateway inventory and explicitly staged rollout queue.
+
+This module has no network client or discovery path. Callers must configure
+targets and inject any rollout adapter after checking their own authorization.
+"""
+from contextlib import contextmanager
+import fcntl
+import hashlib
+import hmac
+import json
+import math
+import os
+from pathlib import Path
+import re
+import secrets
+import sqlite3
+import stat
+import time
+
+
+class RegistryError(Exception):
+    pass
+
+
+class ValidationError(RegistryError):
+    pass
+
+
+class Unauthorized(RegistryError):
+    pass
+
+
+class Forbidden(RegistryError):
+    pass
+
+
+class NotFound(RegistryError):
+    pass
+
+
+class Conflict(RegistryError):
+    pass
+
+
+NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z')
+REFERENCE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z')
+ROLES = {'primary', 'standby', 'edge', 'standalone', 'unknown'}
+HEALTH = {'healthy', 'degraded', 'unhealthy', 'unknown'}
+ROLLOUT_STATES = {'verified', 'rollback', 'blocked'}
+SECRET_KEY = re.compile(r'(?:password|secret|token|credential|private.?key|authorization|api.?key|cookie)', re.I)
+MAX_SNAPSHOT_BYTES = 128 * 1024
+MAX_DIFF_DEPTH = 8
+MAX_DIFF_ITEMS = 256
+
+
+def _name(value, label):
+    if not isinstance(value, str) or not NAME.fullmatch(value):
+        raise ValidationError(f'{label} 格式不正確。')
+    return value
+
+
+def _reference(value, label):
+    if not isinstance(value, str) or not REFERENCE.fullmatch(value):
+        raise ValidationError(f'{label} 格式不正確。')
+    return value
+
+
+def _timestamp(value, label, now):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValidationError(f'{label} 時間不正確。')
+    if value < 0 or value > now + 300:
+        raise ValidationError(f'{label} 時間不在允許範圍。')
+    return float(value)
+
+
+def _mask(value, depth=0):
+    if depth > MAX_DIFF_DEPTH:
+        raise ValidationError('差異內容巢狀過深。')
+    if isinstance(value, dict):
+        if len(value) > MAX_DIFF_ITEMS or any(not isinstance(key, str) for key in value):
+            raise ValidationError('差異內容格式不正確。')
+        return {key: ('[masked]' if SECRET_KEY.search(key) else _mask(item, depth + 1))
+                for key, item in value.items()}
+    if isinstance(value, list):
+        if len(value) > MAX_DIFF_ITEMS:
+            raise ValidationError('差異內容項目過多。')
+        return [_mask(item, depth + 1) for item in value]
+    if isinstance(value, str):
+        return value[:4096]
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValidationError('差異內容含有非有限數值。')
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    raise ValidationError('差異內容含有不支援的資料。')
+
+
+class GatewayRegistry:
+    """Local store for preconfigured identities and staged, adapter-driven work.
+
+    Admin-facing methods (configure/provision/revoke/inventory/enqueue) are
+    privileged local APIs; the embedding HTTP service must authorize callers.
+    An agent credential is accepted only by ``record_snapshot`` and is scoped
+    to its one configured site/gateway pair.
+    """
+
+    def __init__(self, path, clock=None):
+        self.path = Path(path)
+        self.clock = clock or time.time
+        self._prepare_database()
+        with self._db(write=True) as db:
+            db.executescript('''
+                CREATE TABLE IF NOT EXISTS gateways (
+                    site TEXT NOT NULL,
+                    gateway TEXT NOT NULL,
+                    configured_role TEXT NOT NULL,
+                    version TEXT,
+                    role TEXT NOT NULL,
+                    health TEXT NOT NULL,
+                    sampled_at REAL,
+                    evidence_at REAL,
+                    diff_json TEXT NOT NULL DEFAULT '{}',
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY (site, gateway)
+                );
+                CREATE TABLE IF NOT EXISTS agents (
+                    agent_id TEXT PRIMARY KEY,
+                    site TEXT NOT NULL,
+                    gateway TEXT NOT NULL,
+                    token_hash TEXT NOT NULL UNIQUE,
+                    active INTEGER NOT NULL,
+                    created_at REAL NOT NULL,
+                    revoked_at REAL,
+                    FOREIGN KEY (site, gateway) REFERENCES gateways(site, gateway)
+                );
+                CREATE INDEX IF NOT EXISTS agents_scope ON agents(site, gateway, active);
+                CREATE TABLE IF NOT EXISTS rollouts (
+                    operation_id TEXT PRIMARY KEY,
+                    candidate_id TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS rollout_items (
+                    operation_id TEXT NOT NULL REFERENCES rollouts(operation_id) ON DELETE CASCADE,
+                    ordinal INTEGER NOT NULL,
+                    site TEXT NOT NULL,
+                    gateway TEXT NOT NULL,
+                    expected_agent_id TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    actual_operation_id TEXT,
+                    result_json TEXT NOT NULL DEFAULT '{}',
+                    message TEXT NOT NULL DEFAULT '',
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY (operation_id, site, gateway),
+                    UNIQUE (operation_id, ordinal)
+                );
+            ''')
+
+    def _prepare_database(self):
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            info = self.path.lstat()
+        except FileNotFoundError:
+            fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.close(fd)
+            info = self.path.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            raise ValidationError('Registry 資料庫必須是一般檔案。')
+        os.chmod(self.path, 0o600)
+
+    @contextmanager
+    def _db(self, write=False):
+        db = sqlite3.connect(self.path, timeout=10, isolation_level=None)
+        db.row_factory = sqlite3.Row
+        db.execute('PRAGMA foreign_keys=ON')
+        db.execute('PRAGMA busy_timeout=10000')
+        try:
+            db.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
+            yield db
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+    @staticmethod
+    def _identity(row):
+        return {'agent_id': row['agent_id'], 'site': row['site'], 'gateway': row['gateway']}
+
+    def configure_gateway(self, site, gateway, role='unknown'):
+        site, gateway = _name(site, 'site'), _name(gateway, 'gateway')
+        if not isinstance(role, str) or role not in ROLES:
+            raise ValidationError('role 不支援。')
+        now = float(self.clock())
+        with self._db(write=True) as db:
+            db.execute('''INSERT INTO gateways(site,gateway,configured_role,role,health,updated_at)
+                          VALUES(?,?,?,?,?,?) ON CONFLICT(site,gateway) DO UPDATE SET
+                          configured_role=excluded.configured_role, role=excluded.configured_role,
+                          health='unknown', sampled_at=NULL, evidence_at=NULL, diff_json='{}',
+                          updated_at=excluded.updated_at''',
+                       (site, gateway, role, role, 'unknown', now))
+        return {'site': site, 'gateway': gateway, 'role': role}
+
+    def provision_agent(self, site, gateway):
+        site, gateway = _name(site, 'site'), _name(gateway, 'gateway')
+        token = secrets.token_urlsafe(32)
+        token_hash = hashlib.sha256(token.encode()).hexdigest()
+        agent_id, now = secrets.token_hex(16), float(self.clock())
+        with self._db(write=True) as db:
+            target = db.execute('SELECT 1 FROM gateways WHERE site=? AND gateway=?', (site, gateway)).fetchone()
+            if not target:
+                raise NotFound('閘道尚未預配置。')
+            db.execute('UPDATE agents SET active=0, revoked_at=? WHERE site=? AND gateway=? AND active=1',
+                       (now, site, gateway))
+            db.execute('''INSERT INTO agents(agent_id,site,gateway,token_hash,active,created_at)
+                          VALUES(?,?,?,?,1,?)''', (agent_id, site, gateway, token_hash, now))
+        return {'agent_id': agent_id, 'site': site, 'gateway': gateway, 'token': token}
+
+    def revoke_agent(self, agent_id):
+        agent_id = _reference(agent_id, 'agent_id')
+        now = float(self.clock())
+        with self._db(write=True) as db:
+            result = db.execute('UPDATE agents SET active=0,revoked_at=? WHERE agent_id=? AND active=1',
+                                (now, agent_id))
+            if not result.rowcount:
+                raise NotFound('有效 agent 不存在。')
+        return {'agent_id': agent_id, 'revoked': True}
+
+    def authenticate(self, token):
+        if not isinstance(token, str) or not 32 <= len(token) <= 256:
+            raise Unauthorized('agent 憑證無效。')
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        with self._db() as db:
+            row = db.execute('SELECT * FROM agents WHERE token_hash=? AND active=1', (digest,)).fetchone()
+        if not row or not hmac.compare_digest(row['token_hash'], digest):
+            raise Unauthorized('agent 憑證無效。')
+        return self._identity(row)
+
+    def record_snapshot(self, token, snapshot):
+        identity = self.authenticate(token)
+        if not isinstance(snapshot, dict):
+            raise ValidationError('snapshot 格式不正確。')
+        site, gateway = _name(snapshot.get('site'), 'site'), _name(snapshot.get('gateway'), 'gateway')
+        if (site, gateway) != (identity['site'], identity['gateway']):
+            raise Unauthorized('agent 不可更新其他閘道。')
+        version = snapshot.get('version')
+        if not isinstance(version, str) or not version or len(version) > 80 or not version.isprintable():
+            raise ValidationError('version 格式不正確。')
+        role, health = snapshot.get('role'), snapshot.get('health')
+        if not isinstance(role, str) or not isinstance(health, str) or role not in ROLES or health not in HEALTH:
+            raise ValidationError('role 或 health 不支援。')
+        now = float(self.clock())
+        sampled = _timestamp(snapshot.get('sampled_at'), 'sampled_at', now)
+        evidence = snapshot.get('evidence_at')
+        if evidence is not None:
+            evidence = _timestamp(evidence, 'evidence_at', now)
+        masked = _mask(snapshot.get('diff', {}))
+        encoded = json.dumps(masked, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
+        if len(encoded.encode()) > MAX_SNAPSHOT_BYTES:
+            raise ValidationError('差異內容過大。')
+        with self._db(write=True) as db:
+            configured = db.execute('SELECT configured_role FROM gateways WHERE site=? AND gateway=?',
+                                    (site, gateway)).fetchone()
+            if not configured:
+                raise NotFound('閘道尚未預配置。')
+            if role != configured['configured_role']:
+                raise Forbidden('agent 回報的 role 與預配置身份不符。')
+            db.execute('''UPDATE gateways SET version=?,role=?,health=?,sampled_at=?,evidence_at=?,
+                          diff_json=?,updated_at=? WHERE site=? AND gateway=?''',
+                       (version, role, health, sampled, evidence, encoded, now, site, gateway))
+        return self._gateway(site, gateway, now, 300)
+
+    def _gateway(self, site, gateway, now, max_age):
+        with self._db() as db:
+            row = db.execute('SELECT * FROM gateways WHERE site=? AND gateway=?', (site, gateway)).fetchone()
+            active = db.execute('SELECT agent_id FROM agents WHERE site=? AND gateway=? AND active=1',
+                                (site, gateway)).fetchone()
+        if not row:
+            raise NotFound('閘道不存在。')
+        sampled = row['sampled_at']
+        evidence = row['evidence_at']
+        return {'site': row['site'], 'gateway': row['gateway'], 'version': row['version'],
+                'role': row['role'], 'health': row['health'], 'sampled_at': sampled,
+                'evidence_at': evidence, 'diff': json.loads(row['diff_json']),
+                'agent_id': active['agent_id'] if active else None,
+                'fresh': sampled is not None and 0 <= now - sampled <= max_age,
+                'evidence_fresh': evidence is not None and 0 <= now - evidence <= max_age}
+
+    def inventory(self, site=None, gateway=None, max_age=300):
+        if site is not None:
+            site = _name(site, 'site')
+        if gateway is not None:
+            gateway = _name(gateway, 'gateway')
+        if (isinstance(max_age, bool) or not isinstance(max_age, (int, float)) or
+                not math.isfinite(max_age) or max_age <= 0):
+            raise ValidationError('max_age 必須大於零。')
+        now = float(self.clock())
+        query = 'SELECT site,gateway FROM gateways'
+        conditions, params = [], []
+        if site:
+            conditions.append('site=?'); params.append(site)
+        if gateway:
+            conditions.append('gateway=?'); params.append(gateway)
+        if conditions:
+            query += ' WHERE ' + ' AND '.join(conditions)
+        query += ' ORDER BY site,gateway'
+        with self._db() as db:
+            targets = db.execute(query, params).fetchall()
+        return [self._gateway(row['site'], row['gateway'], now, max_age) for row in targets]
+
+    def enqueue_rollout(self, operation_id, candidate_id, targets, approved_agents):
+        operation_id = _reference(operation_id, 'operation_id')
+        candidate_id = _reference(candidate_id, 'candidate_id')
+        if not isinstance(targets, list) or not 1 <= len(targets) <= 10:
+            raise ValidationError('每批需包含 1 至 10 個預配置目標。')
+        if not isinstance(approved_agents, dict):
+            raise Forbidden('必須提供明確核准的 agent 身份。')
+        normalized = []
+        seen = set()
+        for target in targets:
+            if not isinstance(target, dict):
+                raise ValidationError('rollout 目標格式不正確。')
+            site, gateway = _name(target.get('site'), 'site'), _name(target.get('gateway'), 'gateway')
+            if (site, gateway) in seen:
+                raise ValidationError('rollout 目標不可重複。')
+            seen.add((site, gateway))
+            normalized.append((site, gateway))
+        normalized.sort()
+        now = float(self.clock())
+        with self._db(write=True) as db:
+            existing = db.execute('SELECT candidate_id FROM rollouts WHERE operation_id=?', (operation_id,)).fetchone()
+            if existing:
+                saved = db.execute('''SELECT site,gateway,expected_agent_id FROM rollout_items
+                                      WHERE operation_id=? ORDER BY ordinal''', (operation_id,)).fetchall()
+                requested = [(site, gateway, approved_agents.get(f'{site}/{gateway}')) for site, gateway in normalized]
+                actual = [(row['site'], row['gateway'], row['expected_agent_id']) for row in saved]
+                if existing['candidate_id'] != candidate_id or requested != actual:
+                    raise Conflict('operation_id 已用於不同候選或核准範圍。')
+            else:
+                db.execute('INSERT INTO rollouts VALUES(?,?,?,?,?)', (operation_id, candidate_id, 'pending', now, now))
+                for index, (site, gateway) in enumerate(normalized):
+                    target = db.execute('SELECT 1 FROM gateways WHERE site=? AND gateway=?', (site, gateway)).fetchone()
+                    if not target:
+                        raise NotFound('rollout 只允許已預配置的閘道。')
+                    key = f'{site}/{gateway}'
+                    approved = approved_agents.get(key)
+                    active = db.execute('''SELECT agent_id FROM agents WHERE site=? AND gateway=? AND active=1''',
+                                        (site, gateway)).fetchone()
+                    if not active or not isinstance(approved, str) or active['agent_id'] != approved:
+                        raise Forbidden('核准身份不符合該站點閘道。')
+                    db.execute('''INSERT INTO rollout_items(operation_id,ordinal,site,gateway,expected_agent_id,
+                                  state,updated_at) VALUES(?,?,?,?,?,'pending',?)''',
+                               (operation_id, index, site, gateway, approved, now))
+        return self.get_rollout(operation_id)
+
+    def get_rollout(self, operation_id):
+        operation_id = _reference(operation_id, 'operation_id')
+        with self._db() as db:
+            rollout = db.execute('SELECT * FROM rollouts WHERE operation_id=?', (operation_id,)).fetchone()
+            items = db.execute('SELECT * FROM rollout_items WHERE operation_id=? ORDER BY ordinal',
+                               (operation_id,)).fetchall()
+        if not rollout:
+            raise NotFound('rollout 不存在。')
+        return {'operation_id': rollout['operation_id'], 'candidate_id': rollout['candidate_id'],
+                'state': rollout['state'], 'items': [self._item(row) for row in items]}
+
+    @staticmethod
+    def _item(row):
+        return {'site': row['site'], 'gateway': row['gateway'], 'agent_id': row['expected_agent_id'],
+                'state': row['state'], 'actual_operation_id': row['actual_operation_id'],
+                'result': json.loads(row['result_json']), 'message': row['message']}
+
+    @contextmanager
+    def _rollout_execution(self, operation_id):
+        digest = hashlib.sha256(operation_id.encode()).hexdigest()
+        lock = self.path.with_name(f'.{self.path.name}.rollout-{digest}.lock')
+        try:
+            fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        except OSError as error:
+            raise RegistryError('無法安全開啟 rollout 執行鎖。') from error
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or info.st_mode & 0o077 or info.st_nlink != 1):
+                raise RegistryError('rollout 執行鎖必須是所有者限定的一般檔案。')
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                yield None
+            else:
+                yield fd
+        finally:
+            os.close(fd)
+
+    def run_next(self, operation_id, adapter, max_evidence_age=300, *, reconcile=None):
+        operation_id = _reference(operation_id, 'operation_id')
+        if not callable(adapter) or (reconcile is not None and not callable(reconcile)):
+            raise ValidationError('必須注入 rollout adapter；本模組不會連線至閘道。')
+        if (isinstance(max_evidence_age, bool) or not isinstance(max_evidence_age, (int, float)) or
+                not math.isfinite(max_evidence_age) or max_evidence_age <= 0):
+            raise ValidationError('max_evidence_age 必須大於零。')
+        with self._rollout_execution(operation_id) as fd:
+            if fd is None:
+                return self.get_rollout(operation_id)
+            return self._run_next(operation_id, adapter, reconcile, max_evidence_age, fd)
+
+    def _run_next(self, operation_id, adapter, reconcile, max_evidence_age, lock_fd):
+        now = float(self.clock())
+        with self._db(write=True) as db:
+            rollout = db.execute('SELECT * FROM rollouts WHERE operation_id=?', (operation_id,)).fetchone()
+            if not rollout:
+                raise NotFound('rollout 不存在。')
+            rows = db.execute('SELECT * FROM rollout_items WHERE operation_id=? ORDER BY ordinal',
+                               (operation_id,)).fetchall()
+            running = next((row for row in rows if row['state'] == 'running'), None)
+            if running:
+                item, execute, started_at = running, reconcile, running['updated_at']
+            else:
+                item = self._claim_next(db, rollout, rows, now, max_evidence_age)
+                execute, started_at = adapter, now
+            if item is None or execute is None:
+                db.commit()
+                return self.get_rollout(operation_id)
+            request = {'operation_id': operation_id, 'candidate_id': rollout['candidate_id'],
+                       'site': item['site'], 'gateway': item['gateway'],
+                       'approved_agent_id': item['expected_agent_id'], 'started_at': started_at,
+                       'execution_lock_fd': lock_fd}
+
+        try:
+            response = execute(request)
+        except Exception:
+            response = None
+        if response is None:
+            # An interrupted request may already have reached the gateway.
+            # Keep its running claim until the trusted adapter reconciles its outcome.
+            return self.get_rollout(operation_id)
+        return self._finish_item(operation_id, item['ordinal'], request, response, max_evidence_age)
+
+    def _claim_next(self, db, rollout, rows, now, max_evidence_age):
+        pending = next((row for row in rows if row['state'] == 'pending'), None)
+        if pending is None or rollout['state'] in ('complete', 'halted'):
+            return None
+        operation_id = rollout['operation_id']
+        if any(row['state'] != 'verified' for row in rows[:pending['ordinal']]):
+            self._halt_pending(db, operation_id, '前一目標未驗收通過，停止後續批次。', now)
+            db.execute('UPDATE rollouts SET state=?,updated_at=? WHERE operation_id=?', ('halted', now, operation_id))
+            return None
+        target = (pending['site'], pending['gateway'])
+        if db.execute("SELECT 1 FROM rollout_items WHERE site=? AND gateway=? AND state='running'", target).fetchone():
+            return None
+        gateway = db.execute('SELECT * FROM gateways WHERE site=? AND gateway=?', target).fetchone()
+        active = db.execute('SELECT agent_id FROM agents WHERE site=? AND gateway=? AND active=1', target).fetchone()
+        if (not gateway or gateway['health'] != 'healthy' or gateway['sampled_at'] is None or
+                gateway['evidence_at'] is None or
+                not 0 <= now - gateway['sampled_at'] <= max_evidence_age or
+                not 0 <= now - gateway['evidence_at'] <= max_evidence_age or
+                not active or active['agent_id'] != pending['expected_agent_id']):
+            db.execute('UPDATE rollout_items SET state=?,message=?,updated_at=? WHERE operation_id=? AND ordinal=?',
+                       ('blocked', '健康證據過期、閘道不健康或核准身份已撤銷。', now, operation_id, pending['ordinal']))
+            self._halt_pending(db, operation_id, '先前目標因證據或身份未通過檢查。', now)
+            db.execute('UPDATE rollouts SET state=?,updated_at=? WHERE operation_id=?', ('halted', now, operation_id))
+            return None
+        db.execute('UPDATE rollout_items SET state=?,updated_at=? WHERE operation_id=? AND ordinal=?',
+                   ('running', now, operation_id, pending['ordinal']))
+        return pending
+
+    def _halt_pending(self, db, operation_id, message, now):
+        db.execute("UPDATE rollout_items SET state='blocked',message=?,updated_at=? "
+                   "WHERE operation_id=? AND state='pending'", (message, now, operation_id))
+
+    def _finish_item(self, operation_id, ordinal, request, response, max_evidence_age):
+        now = float(self.clock())
+        actual_id = response.get('operation_id') if isinstance(response, dict) else None
+        if not isinstance(actual_id, str) or not REFERENCE.fullmatch(actual_id):
+            actual_id = None
+        identity_ok = isinstance(response, dict) and all(response.get(key) == request[key]
+                         for key in ('site', 'gateway')) and response.get('agent_id') == request['approved_agent_id']
+        state = response.get('state') if isinstance(response, dict) else None
+        evidence_at = response.get('evidence_at') if isinstance(response, dict) else None
+        evidence_ok = (isinstance(evidence_at, (int, float)) and not isinstance(evidence_at, bool) and
+                       math.isfinite(evidence_at) and 0 <= now - evidence_at <= max_evidence_age and
+                       request['started_at'] <= evidence_at and
+                       response.get('verified') is True)
+        if state not in ROLLOUT_STATES or not identity_ok or not actual_id or (state == 'verified' and not evidence_ok):
+            state = 'blocked'
+            message = 'adapter 結果缺少核准身份、有效狀態、實際 operation ID 或新鮮驗收證據。'
+        else:
+            message = {'verified': '驗收證據已核對。', 'rollback': 'adapter 回報已回復。',
+                       'blocked': 'adapter 回報此目標已阻擋。'}[state]
+        try:
+            result = _mask(response.get('result', {})) if isinstance(response, dict) else {}
+            encoded = json.dumps(result, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
+            if len(encoded.encode()) > MAX_SNAPSHOT_BYTES:
+                raise ValidationError('adapter 結果過大。')
+        except (TypeError, ValueError, ValidationError):
+            state, message, encoded = 'blocked', 'adapter 結果無法安全保存。', '{}'
+        with self._db(write=True) as db:
+            if state == 'verified' and not db.execute('''SELECT 1 FROM agents WHERE agent_id=? AND site=?
+                                                        AND gateway=? AND active=1''',
+                                                      (request['approved_agent_id'], request['site'], request['gateway'])).fetchone():
+                state, message = 'blocked', '核准身份已撤銷，停止後續批次。'
+            updated = db.execute('''UPDATE rollout_items SET state=?,actual_operation_id=?,result_json=?,message=?,updated_at=?
+                                    WHERE operation_id=? AND ordinal=? AND state='running' AND updated_at=?''',
+                                 (state, actual_id, encoded, message, now, operation_id, ordinal, request['started_at']))
+            if not updated.rowcount:
+                db.commit()
+                return self.get_rollout(operation_id)
+            if state != 'verified':
+                self._halt_pending(db, operation_id, '前一目標未驗收通過，停止後續批次。', now)
+                rollout_state = 'halted'
+            else:
+                remaining = db.execute("SELECT 1 FROM rollout_items WHERE operation_id=? AND state IN ('pending','running') LIMIT 1",
+                                       (operation_id,)).fetchone()
+                rollout_state = 'pending' if remaining else 'complete'
+            db.execute('UPDATE rollouts SET state=?,updated_at=? WHERE operation_id=?',
+                       (rollout_state, now, operation_id))
+        return self.get_rollout(operation_id)
+GATEWAY_REGISTRY
+  chmod_target 0755 /usr/local/lib/dnscomplex-web/gateway_registry.py
 
   write_file /etc/systemd/system/dnscomplex-web.service <<'EOF'
 [Unit]
@@ -26005,6 +30188,318 @@ PYTHON
     sysctl -w "net.ipv4.ip_local_reserved_ports=$merged" >/dev/null
 }
 
+live_dataplane_unit() {
+  case "$1" in
+    systemd-networkd.service|nftables.service|sing-box.service|xray-dnscomplex.service|    strongswan-swanctl.service|strongswan-starter.service|strongswan.service|ipsec.service|    dnscomplex-network-ready.service|dnscomplex-ipsec-ifaces.service|    dnscomplex-ipsec-ready.service|dnscomplex-routing.service) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+live_dataplane_ready() {
+  local unit
+  for unit in nftables sing-box xray-dnscomplex dnscomplex-network-ready     dnscomplex-ipsec-ifaces dnscomplex-ipsec-ready dnscomplex-routing; do
+    systemctl is-active --quiet "$unit" || return 1
+  done
+  ip link show dev dnscomplex0 >/dev/null 2>&1 &&
+    nft list table inet sing-box >/dev/null 2>&1
+}
+
+live_dataplane_archive_matches() {
+  local stage=$1 state=$2 path unit enabled active
+  live_dataplane_ready || return 1
+  for path in etc/dnscomplex etc/swanctl etc/sing-box etc/nftables.conf     etc/nftables.d/dnscomplex.nft etc/strongswan.d/{swanctl.conf,charon/{resolve,agent,tpm,dhcp}.conf}     etc/systemd/system/{dnscomplex-network-ready.service,dnscomplex-ipsec-ifaces.service,dnscomplex-ipsec-ready.service,dnscomplex-routing.service,sing-box.service.d/dnscomplex.conf,xray-dnscomplex.service}     usr/bin/sing-box usr/local/bin/xray usr/local/etc/xray usr/local/share/xray; do
+    if [[ -e "/$path" || -L "/$path" || -e "$stage/$path" || -L "$stage/$path" ]]; then
+      diff -qr --no-dereference -- "/$path" "$stage/$path" >/dev/null 2>&1 || return 1
+    fi
+  done
+  while IFS=$'\t' read -r unit enabled active; do
+    live_dataplane_unit "$unit" || continue
+    [[ "$(systemctl is-active "$unit" 2>/dev/null || true)" == "$active" ]] || return 1
+  done <"$state"
+}
+
+installer_live_dataplane_matches() (
+  local stage
+  [[ "$DRY_RUN" == 0 && "$DEPLOY_MODE" == routeros-policy ]] || return 1
+  live_dataplane_ready || return 1
+  stage=$(mktemp -d /var/tmp/dnscomplex-live-render.XXXXXX) || return 1
+  trap 'rm -rf -- "$stage"' EXIT
+  DNSCOMPLEX_ROOT=$stage
+  render_lan_alias_runtime && render_singbox && render_swanctl && save_runtime_config || return 1
+  cmp -s <(sed -n '/^[A-Z_][A-Z_0-9]*=/p' /etc/dnscomplex/config.env | sort) \
+    <(sed -n '/^[A-Z_][A-Z_0-9]*=/p' "$stage/etc/dnscomplex/config.env" | sort) || return 1
+  cmp -s /etc/swanctl/swanctl.conf "$stage/etc/swanctl/swanctl.conf" || return 1
+  if [[ -e /var/lib/dnscomplex/lan-alias.json ]]; then
+    python3 "$stage/usr/local/libexec/dnscomplex-lan-alias" verify-owner \
+      --base-candidate "$stage/etc/sing-box/config.json" || return 1
+    mkdir -p "$stage/var/lib/dnscomplex" || return 1
+    cp -p /var/lib/dnscomplex/lan-alias.json "$stage/var/lib/dnscomplex/" || return 1
+  else
+    cmp -s /etc/sing-box/config.json "$stage/etc/sing-box/config.json" || return 1
+  fi
+  # A first boot acquires the alias in the live rules after writing the base
+  # file. A later full render can write the equivalent owned form to disk.
+  local ownership_render
+  for ownership_render in 1 0; do
+    (DRY_RUN=$ownership_render; render_nftables) || return 1
+    if cmp -s /etc/nftables.conf "$stage/etc/nftables.conf" &&
+       cmp -s /etc/nftables.d/dnscomplex.nft "$stage/etc/nftables.d/dnscomplex.nft"; then
+      return 0
+    fi
+  done
+  return 1
+)
+
+reload_installer_firewall() {
+  if ((dns_handoff_active)); then
+    (
+      flock -x 9 || return 1
+      systemctl is-active --quiet "${dns_handoff##*/}-standby.service" || return 1
+      cat /etc/nftables.conf "$dns_handoff/handoff.nft" | nft -f -
+    ) 9>/run/lock/dnscomplex-dns-handoff.lock
+  else
+    systemctl restart nftables
+  fi
+}
+
+# Let in-flight UDP finish and give open TCP queries time to complete.
+enable_services() {
+  [[ "$DRY_RUN" == "1" ]] && return 0
+  local ipsec_unit ipsec_enabled=0 monitoring_unit
+  apply_systemd_ssh_generator_disable
+  apply_runtime_network_settings
+  systemctl daemon-reload
+  systemctl restart systemd-journald
+  journalctl --rotate || true
+  journalctl --vacuum-size=512M || true
+  systemctl enable --now dnscomplex-restore-recovery.service
+  systemctl enable --now dnscomplex-restore-services.service
+  if [[ "$DEPLOY_MODE" == "routeros-policy" ]]; then
+    systemctl enable --now nftables
+  else
+    systemctl enable --now systemd-networkd nftables dnsmasq radvd
+  fi
+  if (( ${keep_live_dataplane:-0} )); then
+    systemctl restart smartdns AdGuardHome
+  else
+    reload_installer_firewall
+    systemctl enable --now dnscomplex-network-ready
+    # DNS must be available even while the external IPsec readiness job waits.
+    systemctl enable --now smartdns AdGuardHome sing-box xray-dnscomplex
+    systemctl restart smartdns AdGuardHome sing-box xray-dnscomplex
+    systemctl enable --now dnscomplex-ipsec-ifaces
+    for ipsec_unit in strongswan-swanctl strongswan-starter strongswan ipsec; do
+      if systemctl list-unit-files "${ipsec_unit}.service" >/dev/null 2>&1; then
+        if systemctl enable --now "$ipsec_unit" && systemctl restart "$ipsec_unit"; then
+          ipsec_enabled=1
+          break
+        fi
+      fi
+    done
+    [[ "$ipsec_enabled" == "1" ]] || warn "no strongSwan systemd unit found; IPsec may need manual service setup"
+    systemctl enable dnscomplex-ipsec-ready dnscomplex-routing
+    # Readiness also starts routing via OnSuccess. Join that job.
+    systemctl stop dnscomplex-routing
+    systemctl reset-failed dnscomplex-ipsec-ready dnscomplex-routing
+    systemctl restart dnscomplex-ipsec-ready || warn "selected external IPsec egress is currently unavailable; fail-closed recovery will continue from the health timer"
+    systemctl start dnscomplex-routing || warn "policy routing is waiting for selected IPsec egress readiness"
+  fi
+  systemctl enable --now dnscomplex-web
+  systemctl enable --now dnscomplex-metrics
+  systemctl restart dnscomplex-web dnscomplex-metrics
+  if [[ "$PROMETHEUS_MODE" == "local" ]]; then
+    systemctl enable --now dnscomplex-alertmanager.service dnscomplex-prometheus.service
+  else
+    for monitoring_unit in dnscomplex-prometheus.service dnscomplex-alertmanager.service; do
+      if systemctl is-enabled --quiet "$monitoring_unit"; then
+        systemctl disable --now "$monitoring_unit"
+      fi
+    done
+  fi
+  if [[ "$DNSCOMPLEX_WEB_TLS_MODE" == "managed" ]]; then
+    systemctl enable --now dnscomplex-web-https.service || die "HTTPS management did not start; recover using the VM console"
+    systemctl restart dnscomplex-web-https.service || die "unable to reload managed HTTPS"
+  elif systemctl is-active --quiet dnscomplex-web-https.service; then
+    systemctl disable --now dnscomplex-web-https.service
+  fi
+}
+
+start_installer_timers() {
+  systemctl enable --now \
+    dnscomplex-health.timer \
+    dnscomplex-update.timer \
+    dnscomplex-cn-overrides.timer \
+    dnscomplex-nftset-refresh.timer \
+    dnscomplex-metrics-sample.timer
+  systemctl restart dnscomplex-health.timer \
+    dnscomplex-update.timer \
+    dnscomplex-cn-overrides.timer \
+    dnscomplex-nftset-refresh.timer \
+    dnscomplex-metrics-sample.timer
+  systemctl reset-failed \
+    dnscomplex-health \
+    dnscomplex-update \
+    dnscomplex-cn-overrides \
+    dnscomplex-nftset-refresh \
+    dnscomplex-metrics-sample
+}
+
+validate_rendered_install() {
+  [[ "$DRY_RUN" == "1" ]] && return 0
+  local swan_file=/etc/swanctl/swanctl.conf
+  local -a python_files=(
+    /usr/local/libexec/dnscomplex-operation
+    /usr/local/lib/dnscomplex-config/candidate.py
+    /usr/local/lib/dnscomplex-config/adguard-auth.py
+    /usr/local/lib/dnscomplex-metrics/exporter.py
+    /usr/local/lib/dnscomplex-redact/redact.py
+    /usr/local/lib/dnscomplex-soak/runner.py
+    /usr/local/lib/dnscomplex-web/app.py
+    /usr/local/share/dnscomplex/purevpn/purevpn_server.py
+    /opt/dnscomplex-purevpn-selector/purevpn_probe.py
+    /opt/dnscomplex-purevpn-selector/purevpn_apply.py
+    /opt/dnscomplex-purevpn-selector/purevpn_select.py
+    /opt/dnscomplex-purevpn-selector/purevpn_web.py
+    /usr/local/lib/dnscomplex-xray/render.py
+  )
+  if [[ "$DEPLOY_MODE" == routeros-policy ]]; then
+    python_files+=(/usr/local/lib/dnscomplex-routeros/dns-relay.py)
+  fi
+  local -a unit_files=(
+    /etc/systemd/system/dnscomplex-operation@.service
+    /etc/systemd/system/dnscomplex-operation-recovery@.service
+    /etc/systemd/system/dnscomplex-operation-guard@.service
+    /etc/systemd/system/dnscomplex-operation-guard@.timer
+    /etc/systemd/system/AdGuardHome.service
+    /etc/systemd/system/dnscomplex-cn-overrides.service
+    /etc/systemd/system/dnscomplex-cn-overrides.timer
+    /etc/systemd/system/dnscomplex-health.service
+    /etc/systemd/system/dnscomplex-health.timer
+    /etc/systemd/system/dnscomplex-ipsec-ifaces.service
+    /etc/systemd/system/dnscomplex-ipsec-ready.service
+    /etc/systemd/system/dnscomplex-metrics-sample.service
+    /etc/systemd/system/dnscomplex-metrics-sample.timer
+    /etc/systemd/system/dnscomplex-metrics.service
+    /etc/systemd/system/dnscomplex-network-ready.service
+    /etc/systemd/system/dnscomplex-nftset-refresh.service
+    /etc/systemd/system/dnscomplex-nftset-refresh.timer
+    /etc/systemd/system/dnscomplex-restore-recovery.service
+    /etc/systemd/system/dnscomplex-restore-services.service
+    /etc/systemd/system/dnscomplex-routing.service
+    /etc/systemd/system/dnscomplex-update.service
+    /etc/systemd/system/dnscomplex-update.timer
+    /etc/systemd/system/dnscomplex-web.service
+    /etc/systemd/system/dnscomplex-web-https.service
+    /etc/systemd/system/xray-dnscomplex.service
+  )
+
+  log "preflight: validate rendered configuration before service changes"
+  if [[ "$DNSCOMPLEX_WEB_TLS_MODE" == "managed" ]]; then
+    /usr/local/libexec/dnscomplex-web-caddy adapt --adapter caddyfile \
+      --config /etc/dnscomplex/management.Caddyfile >/dev/null
+  fi
+  bash -n /usr/local/sbin/dnscomplex
+  python3 -m py_compile "${python_files[@]}"
+  validate_rendered_smartdns
+  /opt/AdGuardHome/AdGuardHome --check-config -c /etc/AdGuardHome/AdGuardHome.yaml
+  sing-box check -c /etc/sing-box/config.json
+  xray run -test -format=json -config /usr/local/etc/xray/config.json
+  nft -c -f /etc/nftables.conf
+  python3 - "$swan_file" <<'PY'
+import pathlib
+import sys
+
+text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+depth = 0
+quoted = False
+escaped = False
+for char in text:
+    if escaped:
+        escaped = False
+        continue
+    if quoted and char == "\\":
+        escaped = True
+        continue
+    if char == '"':
+        quoted = not quoted
+        continue
+    if quoted:
+        if char == "\n":
+            raise SystemExit("newline inside quoted swanctl value")
+        continue
+    if char == "{":
+        depth += 1
+    elif char == "}":
+        depth -= 1
+        if depth < 0:
+            raise SystemExit("unbalanced swanctl closing brace")
+if quoted or depth:
+    raise SystemExit("unbalanced swanctl configuration")
+for required in ("connections {", "secrets {", "ai {", "cn {"):
+    if required not in text:
+        raise SystemExit(f"missing swanctl section: {required}")
+PY
+  systemd-analyze verify "${unit_files[@]}" smartdns.service sing-box.service
+  log "preflight: rendered configuration valid"
+}
+
+close_existing_lan_alias_before_render() {
+  [[ "$DRY_RUN" == "1" ]] && return 0
+  local helper state config
+  helper=$(target_path /usr/local/libexec/dnscomplex-lan-alias)
+  state=$(target_path /var/lib/dnscomplex/lan-alias.json)
+  config=$(target_path /etc/sing-box/config.json)
+  if [[ -e "$state" || -L "$state" ]]; then
+    [[ -x "$helper" ]] || die "LAN alias ownership state exists but its validator is missing; refusing to replace sing-box config"
+    python3 "$helper" close --config "$config" --state "$state" ||
+      die "could not close and verify LAN alias readiness before replacing configuration"
+  elif [[ -x "$helper" ]]; then
+    # A leftover readiness marker without ownership state is inconsistent. Let
+    # the helper close it before any base renderer can replace its config.
+    python3 "$helper" close --config "$config" --state "$state" ||
+      die "could not close stale LAN alias readiness before replacing configuration"
+  fi
+}
+
+stage_upgrade_adguard_data() (
+  local source=$1 destination=$2 entry
+  shopt -s dotglob nullglob
+  mkdir -m 0700 -- "$destination" || return
+  for entry in "$source"/*; do
+    case "${entry##*/}" in
+      querylog.json|querylog.json.*|stats.db|sessions.db) continue ;;
+    esac
+    cp -a -- "$entry" "$destination/" || return
+  done
+)
+
+# Keep the previous filtering and DNS classification available while package
+# scripts and the installer restart the primary services.
+reserve_upgrade_dns_ports() {
+  # During a restart these sockets temporarily disappear. The expanded
+  # ephemeral range must not let a DNS client claim a resolver's port.
+  local reserved merged
+  reserved=$(sysctl -n net.ipv4.ip_local_reserved_ports) || return 1
+  merged=$(python3 - "$reserved" "$@" <<'PYTHON'
+import sys
+
+ports = {int(value) for value in sys.argv[2:]}
+for value in filter(None, sys.argv[1].split(",")):
+    first, _, last = value.partition("-")
+    ports.update(range(int(first), int(last or first) + 1))
+ranges = []
+for port in sorted(ports):
+    if ranges and ranges[-1][-1] + 1 == port:
+        ranges[-1][-1] = port
+    else:
+        ranges.append([port, port])
+print(",".join(str(first) if first == last else f"{first}-{last}" for first, last in ranges))
+PYTHON
+  ) || return 1
+  [[ "$reserved" == "$merged" ]] ||
+    sysctl -w "net.ipv4.ip_local_reserved_ports=$merged" >/dev/null
+}
+
 start_upgrade_dns_handoff() {
   [[ "${DRY_RUN:-0}" != 1 ]] || return 0
   if ! systemctl is-active --quiet AdGuardHome; then
@@ -26012,11 +30507,18 @@ start_upgrade_dns_handoff() {
     return 0
   fi
 
-  local lan_if=$WAN_IFACE port index probe classifier_port
+  local lan_if=$WAN_IFACE port index probe classifier_port primary_ip
   local -a live_ports
   [[ "$DEPLOY_MODE" == routeros-policy ]] || lan_if+=".$LAN_VLAN_ID"
   # AdGuard query logs can exceed the memory-backed /run filesystem.
   dns_handoff=$(mktemp -d /var/tmp/dnscomplex-dns-upgrade.XXXXXX)
+  if [[ "$DEPLOY_MODE" == "routeros-policy" ]]; then
+    primary_ip=$LINUX_LAN_IPV4
+  else
+    primary_ip=$LINUX_TRANSIT_IPV4
+  fi
+  [[ -n "$primary_ip" ]] || die "primary AdGuard address is missing for DNS handoff"
+  printf '%s\n' "$primary_ip" >"$dns_handoff/primary.address"
   mapfile -t live_ports < <(jq -r '
     .dns.servers[] | select(.type == "udp" and .server == "127.0.0.1") |
     .server_port' /etc/sing-box/config.json)
@@ -26149,16 +30651,43 @@ if routeros_policy:
     ])
 rules.append("}")
 (directory / "handoff.nft").write_text("\n".join(rules) + "\n")
+primary_routes = [
+    "flush chain inet dnscomplex_dns_upgrade udp_output_zone",
+    "flush chain inet dnscomplex_dns_upgrade smartdns_primary_zone",
+    "flush chain inet dnscomplex_dns_upgrade ingress",
+    "flush chain inet dnscomplex_dns_upgrade output",
+]
+(directory / "primary-routes.nft").write_text("\n".join(primary_routes) + "\n")
+standby_routes = [
+    "flush chain inet dnscomplex_dns_upgrade udp_output_zone",
+    "flush chain inet dnscomplex_dns_upgrade smartdns_primary_zone",
+    "flush chain inet dnscomplex_dns_upgrade ingress",
+    "flush chain inet dnscomplex_dns_upgrade output",
+    "add rule inet dnscomplex_dns_upgrade udp_output_zone ip daddr 127.0.0.1 udp dport 53 ct zone set 15353",
+    f"add rule inet dnscomplex_dns_upgrade smartdns_primary_zone ip daddr 127.0.0.1 udp dport {{ {', '.join(map(str, ports))} }} ct zone set 26053",
+    f"add rule inet dnscomplex_dns_upgrade ingress iifname {interface} meta l4proto {{ tcp, udp }} th dport 53 redirect to :15353",
+    "add rule inet dnscomplex_dns_upgrade output meta l4proto { tcp, udp } th dport 53 ip daddr 127.0.0.1 redirect to :15353",
+]
+standby_routes.extend(
+    f"add rule inet dnscomplex_dns_upgrade output ip daddr 127.0.0.1 udp dport {port} redirect to :{backup}"
+    for port, backup in ports.items()
+)
+(directory / "standby-routes.nft").write_text("\n".join(standby_routes) + "\n")
 PY
-  # Track the actual service processes and keep the transaction lock in the caller.
-  (exec /usr/sbin/smartdns -f -c "$dns_handoff/smartdns.conf" -p "$dns_handoff/smartdns.pid" 8>&-) \
-    >"$dns_handoff/smartdns.console" 2>&1 &
-  dns_handoff_pids+=("$!")
-  (exec sing-box run -c "$dns_handoff/sing-box.json" 8>&-) >"$dns_handoff/sing-box.log" 2>&1 &
-  dns_handoff_pids+=("$!")
-  (exec /opt/AdGuardHome/AdGuardHome --web-addr 127.0.0.1:13000 \
-    -c "$dns_handoff/AdGuardHome.yaml" -w "$dns_handoff" 8>&-) >"$dns_handoff/adguard.log" 2>&1 &
-  dns_handoff_pids+=("$!")
+  cat >"$dns_handoff/standby.sh" <<EOF
+#!/usr/bin/env bash
+set -e
+pids=()
+/usr/sbin/smartdns -f -c "$dns_handoff/smartdns.conf" -p "$dns_handoff/smartdns.pid" 8>&- >"$dns_handoff/smartdns.console" 2>&1 & pids+=("\$!")
+sing-box run -c "$dns_handoff/sing-box.json" 8>&- >"$dns_handoff/sing-box.log" 2>&1 & pids+=("\$!")
+/opt/AdGuardHome/AdGuardHome --web-addr 127.0.0.1:13000 -c "$dns_handoff/AdGuardHome.yaml" -w "$dns_handoff" 8>&- >"$dns_handoff/adguard.log" 2>&1 & pids+=("\$!")
+trap 'kill "\${pids[@]}" 2>/dev/null || true; wait 2>/dev/null || true' TERM INT EXIT
+wait -n "\${pids[@]}"
+EOF
+  chmod 0700 "$dns_handoff/standby.sh"
+  systemd-run --quiet --collect --unit="${dns_handoff##*/}-standby" \
+    --property=Type=exec --property=Restart=on-failure --property=RestartSec=250ms --property=KillMode=control-group \
+    /bin/bash "$dns_handoff/standby.sh"
 
   # A positive answer on a profile listener populates its live nftables set.
   for probe in 26053:example.com 26054:openai.com 26055:youku.com; do
@@ -26166,10 +30695,11 @@ PY
     wait_upgrade_dns "$port" +notcp "${probe#*:}" || die "backup SmartDNS group on $port is not ready"
   done
   wait_handoff_adguard_dns 15353 || die "backup AdGuard Home is not ready"
+  printf '%s\n' standby >"$dns_handoff/route-mode"
   start_upgrade_dns_handoff_guard
   (
     flock -x 9
-    systemctl is-active --quiet "${dns_handoff##*/}.service"
+    systemctl is-active --quiet "${dns_handoff##*/}-guard.service"
     nft -f "$dns_handoff/handoff.nft"
   ) 9>/run/lock/dnscomplex-dns-handoff.lock
   dns_handoff_active=1
@@ -26180,7 +30710,8 @@ PY
 }
 
 upgrade_dns_answer_ready() {
-  dig @127.0.0.1 -p "$1" "${3:-example.com}" A "$2" +short +time=1 +tries=1 |
+  local address=${4:-127.0.0.1}
+  dig "@$address" -p "$1" "${3:-example.com}" A "$2" +short +time=1 +tries=1 |
     grep -E '^[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+$' >/dev/null
 }
 
@@ -26194,12 +30725,12 @@ wait_upgrade_dns() {
 }
 
 wait_handoff_adguard_dns() {
-  local port=$1 deadline=$((SECONDS + 30))
+  local port=$1 address=${2:-127.0.0.1} deadline=$((SECONDS + 30))
   # AdGuard Home may still be opening its listeners. Use a single
   # deadline for both transports before changing the traffic path.
   while ((SECONDS < deadline)); do
-    if upgrade_dns_answer_ready "$port" +notcp && ((SECONDS < deadline)) &&
-       upgrade_dns_answer_ready "$port" +tcp && ((SECONDS < deadline)); then
+    if upgrade_dns_answer_ready "$port" +notcp example.com "$address" && ((SECONDS < deadline)) &&
+       upgrade_dns_answer_ready "$port" +tcp example.com "$address" && ((SECONDS < deadline)); then
       return 0
     fi
     sleep .1
@@ -26214,112 +30745,64 @@ clear_upgrade_dns_udp() {
   [[ "$rc" == 0 || "$rc" == 1 ]]
 }
 
-live_dataplane_unit() {
-  case "$1" in
-    systemd-networkd.service|nftables.service|sing-box.service|xray-dnscomplex.service|    strongswan-swanctl.service|strongswan-starter.service|strongswan.service|ipsec.service|    dnscomplex-network-ready.service|dnscomplex-ipsec-ifaces.service|    dnscomplex-ipsec-ready.service|dnscomplex-routing.service) return 0 ;;
-    *) return 1 ;;
-  esac
-}
 
-live_dataplane_ready() {
-  local unit
-  for unit in nftables sing-box xray-dnscomplex dnscomplex-network-ready     dnscomplex-ipsec-ifaces dnscomplex-ipsec-ready dnscomplex-routing; do
-    systemctl is-active --quiet "$unit" || return 1
-  done
-  ip link show dev dnscomplex0 >/dev/null 2>&1 &&
-    nft list table inet sing-box >/dev/null 2>&1
-}
-
-live_dataplane_archive_matches() {
-  local stage=$1 state=$2 path unit enabled active
-  live_dataplane_ready || return 1
-  for path in etc/dnscomplex etc/swanctl etc/sing-box etc/nftables.conf     etc/nftables.d/dnscomplex.nft etc/strongswan.d/{swanctl.conf,charon/{resolve,agent,tpm,dhcp}.conf}     etc/systemd/system/{dnscomplex-network-ready.service,dnscomplex-ipsec-ifaces.service,dnscomplex-ipsec-ready.service,dnscomplex-routing.service,sing-box.service.d/dnscomplex.conf,xray-dnscomplex.service}     usr/bin/sing-box usr/local/bin/xray usr/local/etc/xray usr/local/share/xray; do
-    if [[ -e "/$path" || -L "/$path" || -e "$stage/$path" || -L "$stage/$path" ]]; then
-      diff -qr --no-dereference -- "/$path" "$stage/$path" >/dev/null 2>&1 || return 1
-    fi
-  done
-  while IFS=$'\t' read -r unit enabled active; do
-    live_dataplane_unit "$unit" || continue
-    [[ "$(systemctl is-active "$unit" 2>/dev/null || true)" == "$active" ]] || return 1
-  done <"$state"
-}
-
-installer_live_dataplane_matches() (
-  local stage
-  [[ "$DRY_RUN" == 0 && "$DEPLOY_MODE" == routeros-policy ]] || return 1
-  live_dataplane_ready || return 1
-  stage=$(mktemp -d /var/tmp/dnscomplex-live-render.XXXXXX) || return 1
-  trap 'rm -rf -- "$stage"' EXIT
-  DNSCOMPLEX_ROOT=$stage
-  render_lan_alias_runtime && render_singbox && render_swanctl && save_runtime_config || return 1
-  cmp -s <(sed -n '/^[A-Z_][A-Z_0-9]*=/p' /etc/dnscomplex/config.env | sort) \
-    <(sed -n '/^[A-Z_][A-Z_0-9]*=/p' "$stage/etc/dnscomplex/config.env" | sort) || return 1
-  cmp -s /etc/swanctl/swanctl.conf "$stage/etc/swanctl/swanctl.conf" || return 1
-  if [[ -e /var/lib/dnscomplex/lan-alias.json ]]; then
-    python3 "$stage/usr/local/libexec/dnscomplex-lan-alias" verify-owner \
-      --base-candidate "$stage/etc/sing-box/config.json" || return 1
-    mkdir -p "$stage/var/lib/dnscomplex" || return 1
-    cp -p /var/lib/dnscomplex/lan-alias.json "$stage/var/lib/dnscomplex/" || return 1
-  else
-    cmp -s /etc/sing-box/config.json "$stage/etc/sing-box/config.json" || return 1
-  fi
-  # A first boot acquires the alias in the live rules after writing the base
-  # file. A later full render can write the equivalent owned form to disk.
-  local ownership_render
-  for ownership_render in 1 0; do
-    (DRY_RUN=$ownership_render; render_nftables) || return 1
-    if cmp -s /etc/nftables.conf "$stage/etc/nftables.conf" &&
-       cmp -s /etc/nftables.d/dnscomplex.nft "$stage/etc/nftables.d/dnscomplex.nft"; then
-      return 0
-    fi
-  done
-  return 1
-)
-
-reload_installer_firewall() {
-  if ((dns_handoff_active)); then
-    (
-      flock -x 9 || return 1
-      systemctl is-active --quiet "${dns_handoff##*/}.service" || return 1
-      cat /etc/nftables.conf "$dns_handoff/handoff.nft" | nft -f -
-    ) 9>/run/lock/dnscomplex-dns-handoff.lock
-  else
-    systemctl restart nftables
-  fi
-}
-
-# Let in-flight UDP finish and give open TCP queries time to complete.
 wait_upgrade_dns_drain() {
   local port=$1 attempt
   for ((attempt=0; attempt<40; attempt++)); do
-    sleep .1
     if ! ss -Hnt state established "sport = :$port" | grep . >/dev/null && ((attempt >= 19)); then
-      break
+      return 0
     fi
+    sleep .1
   done
+  return 1
+}
+
+wait_upgrade_dns_standby() {
+  local unit=$1 deadline=$((SECONDS + 8)) state
+  while ((SECONDS < deadline)); do
+    systemctl is-active --quiet "$unit" && return 0
+    state=$(systemctl show --property=ActiveState --value "$unit" 2>/dev/null || true)
+    case "$state" in
+      activating|reloading|deactivating|active) sleep .25 ;;
+      failed|inactive|unknown|"") sleep .25 ;;
+      *) sleep .25 ;;
+    esac
+  done
+  systemctl is-active --quiet "$unit"
+}
+
+switch_upgrade_dns_routes() {
+  local mode=$1 rules_file
+  case "$mode" in
+    primary|standby) rules_file="$dns_handoff/$mode-routes.nft" ;;
+    *) return 2 ;;
+  esac
+  (
+    flock -x 9 || return 1
+    if [[ "$mode" == standby ]]; then
+      systemctl is-active --quiet "${dns_handoff##*/}-standby.service" || return 1
+    fi
+    nft -f "$rules_file" || return 1
+    printf '%s\n' "$mode" >"$dns_handoff/route-mode"
+  ) 9>/run/lock/dnscomplex-dns-handoff.lock
 }
 
 finish_upgrade_dns_handoff() {
+  local primary_ip
   ((dns_handoff_active)) || return 0
-  # Reach the primary listener without the loopback handoff rule.
+  primary_ip=$(cat "$dns_handoff/primary.address") || return 1
+  # Probe AdGuard on its configured interface address so standby NAT stays active.
   log "DNS handoff: checking primary listeners at $(date +%s.%N)"
-  nft -f - <<'NFT' || return 1
-flush chain inet dnscomplex_dns_upgrade udp_output_zone
-flush chain inet dnscomplex_dns_upgrade smartdns_primary_zone
-flush chain inet dnscomplex_dns_upgrade output
-NFT
-  if ! wait_handoff_adguard_dns 53; then
-    warn "primary DNS did not recover"
+  if ! wait_handoff_adguard_dns 53 "$primary_ip"; then
+    warn "primary DNS is not ready; the standby DNS handoff remains active"
     return 1
   fi
-  # New UDP datagrams use the primary zone, including from reused source
-  # ports. Standby replies keep their zone until outstanding requests drain.
-  log "DNS handoff: draining standby at $(date +%s.%N)"
-  nft -f - <<'NFT' || return 1
-flush chain inet dnscomplex_dns_upgrade udp_ingress_zone
-flush chain inet dnscomplex_dns_upgrade ingress
-NFT
-  wait_upgrade_dns_drain 15353 || return 1
+  switch_upgrade_dns_routes primary || return 1
+  log "DNS handoff: draining established standby DNS connections"
+  if ! wait_upgrade_dns_drain 15353; then
+    log "primary DNS is active; standby retained until established TCP connections drain"
+    return 0
+  fi
   cleanup_upgrade_dns_handoff || return 1
   log "DNS handoff: primary restored at $(date +%s.%N)"
 }
@@ -26336,8 +30819,17 @@ upgrade_dns_handoff_process_start() {
 
 # Keep rule deletion and zone cleanup together, including across installers.
 remove_upgrade_dns_handoff_rules() (
-  local directory=$1 rules handle family port
+  local directory=$1 primary_required=${2:-0} rules handle family port primary_ip
   flock -x 9 || return 1
+  if [[ "$primary_required" == "1" ]]; then
+    [[ "$(cat "$directory/route-mode" 2>/dev/null || true)" == primary ]] || return 1
+    primary_ip=$(cat "$directory/primary.address") || return 1
+    upgrade_dns_answer_ready 53 +notcp example.com "$primary_ip" || return 1
+    upgrade_dns_answer_ready 53 +tcp example.com "$primary_ip" || return 1
+    if ss -Hnt state established "sport = :15353" | grep . >/dev/null; then
+      return 1
+    fi
+  fi
   if ! rules=$(nft -j -a list table inet dnscomplex_dns_upgrade 2>/dev/null); then
     nft list tables >/dev/null
     return
@@ -26358,242 +30850,144 @@ remove_upgrade_dns_handoff_rules() (
 ) 9>/run/lock/dnscomplex-dns-handoff.lock
 
 watch_upgrade_dns_handoff() {
-  local directory=$1 identity pid start
-  shift
+  local directory=$1 owner=${2%%:*} owner_start=${2#*:} primary_ip=$3 mode
+  local unit="${1##*/}-standby.service" dns_handoff=$1 dns_handoff_active=1 standby_ok
+  local -a dns_handoff_pids=()
   while [[ -d "$directory" ]]; do
-    for identity in "$@"; do
-      pid=${identity%%:*}
-      start=${identity#*:}
-      [[ "$(upgrade_dns_handoff_process_start "$pid")" == "$start" ]] && continue
-      printf 'DNS handoff abandoned: process %s exited\n' "$pid"
-      remove_upgrade_dns_handoff_rules "$directory" || return 1
-      # The first identity belongs to the caller. Stop only standby processes.
-      shift
-      for identity in "$@"; do
-        pid=${identity%%:*}
-        start=${identity#*:}
-        if [[ "$(upgrade_dns_handoff_process_start "$pid")" == "$start" ]]; then
-          kill "$pid" 2>/dev/null || true
-        fi
-      done
+    standby_ok=1
+    wait_upgrade_dns_standby "$unit" || standby_ok=0
+    if ! nft list table inet dnscomplex_dns_upgrade >/dev/null 2>&1; then
+      if [[ "$(upgrade_dns_handoff_process_start "$owner")" == "$owner_start" ]]; then
+        sleep .1
+        continue
+      fi
+      systemctl stop "$unit" 2>/dev/null || true
       rm -rf -- "$directory"
       return 0
-    done
-    sleep .1
+    fi
+    [[ "$(upgrade_dns_handoff_process_start "$owner")" == "$owner_start" ]] && { sleep .1; continue; }
+    mode=$(cat "$directory/route-mode" 2>/dev/null || printf standby)
+    if (( standby_ok == 0 )); then
+      if wait_handoff_adguard_dns 53 "$primary_ip"; then
+        if [[ "$mode" != primary ]] && ! switch_upgrade_dns_routes primary; then
+          sleep 1
+          continue
+        fi
+        if ! ss -Hnt state established "sport = :15353" | grep . >/dev/null; then
+          if cleanup_upgrade_dns_handoff 0; then return 0; fi
+        fi
+        sleep .5
+        continue
+      fi
+      printf 'standby service failed; primary DNS unavailable; retry after repairing the DNS service\n' \
+        >"$directory/recovery-required"
+      printf 'standby DNS failed while primary is unavailable; preserving recovery assets at %s\n' \
+        "$directory" >&2
+      if ! remove_upgrade_dns_handoff_rules "$directory"; then
+        sleep 1
+        continue
+      fi
+      systemctl stop "$unit" 2>/dev/null || true
+      return 0
+    fi
+    if ! wait_handoff_adguard_dns 53 "$primary_ip"; then
+      if [[ "$mode" != standby ]] && ! switch_upgrade_dns_routes standby; then
+        sleep 1
+        continue
+      fi
+      sleep 1
+      continue
+    fi
+    if [[ "$mode" != primary ]] && ! switch_upgrade_dns_routes primary; then
+      sleep 1
+      continue
+    fi
+    if ! ss -Hnt state established "sport = :15353" | grep . >/dev/null; then
+      if cleanup_upgrade_dns_handoff 0; then return 0; fi
+    fi
+    sleep .5
   done
 }
 
 start_upgrade_dns_handoff_guard() {
-  local owner=$BASHPID pid start
-  local -a identities=()
-  for pid in "$owner" "${dns_handoff_pids[@]}"; do
-    start=$(upgrade_dns_handoff_process_start "$pid") || die "DNS handoff process $pid exited"
-    identities+=("$pid:$start")
-  done
+  local owner=$BASHPID start primary_ip
+  start=$(upgrade_dns_handoff_process_start "$owner") || die "DNS handoff owner exited"
+  primary_ip=$(cat "$dns_handoff/primary.address") || die "DNS handoff primary address is missing"
   {
     declare -f upgrade_dns_handoff_process_start clear_upgrade_dns_udp \
-      remove_upgrade_dns_handoff_rules watch_upgrade_dns_handoff
+      remove_upgrade_dns_handoff_rules wait_upgrade_dns_standby wait_upgrade_dns_drain upgrade_dns_answer_ready \
+      wait_handoff_adguard_dns switch_upgrade_dns_routes cleanup_upgrade_dns_handoff \
+      watch_upgrade_dns_handoff
     printf '%s\n' 'watch_upgrade_dns_handoff "$@"'
   } >"$dns_handoff/guard.sh"
-  # Use a separate systemd cgroup so stopping the installer cannot stop its
-  # cleanup. All state is per handoff, even during a subsequent retry.
-  systemd-run --quiet --collect --unit="${dns_handoff##*/}" \
+  # Keep a single handoff supervisor beyond the transaction's cgroup. It retries
+  # primary readiness and drains old TCP sessions before stopping the standby.
+  systemd-run --quiet --collect --unit="${dns_handoff##*/}-guard" \
     --property=Type=exec --property=Restart=on-failure --property=RestartSec=250ms \
-    /bin/bash "$dns_handoff/guard.sh" "$dns_handoff" "${identities[@]}" 8>&-
+    /bin/bash "$dns_handoff/guard.sh" "$dns_handoff" "$owner:$start" "$primary_ip" 8>&-
 }
 
 cleanup_upgrade_dns_handoff() {
-  local pid
-  remove_upgrade_dns_handoff_rules "$dns_handoff" || return 1
-  dns_handoff_active=0
-  if [[ -f "$dns_handoff/guard.sh" ]]; then
-    systemctl stop "${dns_handoff##*/}.service" 2>/dev/null || true
+  local stop_guard=${1:-1} primary_ip mode standby_unit
+  [[ -n "$dns_handoff" && -d "$dns_handoff" ]] || return 0
+  standby_unit="${dns_handoff##*/}-standby.service"
+  if ! ((dns_handoff_active)); then
+    if nft -j list table inet dnscomplex_dns_upgrade 2>/dev/null |
+       jq -e --arg owner "owner_${dns_handoff##*.}" '.nftables | any(.[]; .chain.name == $owner)' >/dev/null; then
+      dns_handoff_active=1
+    else
+      (( stop_guard == 0 )) || systemctl stop "${dns_handoff##*/}-guard.service" 2>/dev/null || true
+      systemctl stop "$standby_unit" 2>/dev/null || true
+      rm -rf -- "$dns_handoff"
+      dns_handoff=""
+      return 0
+    fi
   fi
-  for pid in "${dns_handoff_pids[@]}"; do kill "$pid" 2>/dev/null || true; done
-  for pid in "${dns_handoff_pids[@]}"; do wait "$pid" 2>/dev/null || true; done
+
+  primary_ip=$(cat "$dns_handoff/primary.address") || return 1
+  mode=$(cat "$dns_handoff/route-mode" 2>/dev/null || printf standby)
+  if ! wait_handoff_adguard_dns 53 "$primary_ip"; then
+    if systemctl is-active --quiet "$standby_unit"; then
+      if [[ "$mode" != standby ]]; then
+        switch_upgrade_dns_routes standby || return 1
+      fi
+      warn "primary DNS is unavailable; retaining the active standby handoff for recovery"
+    else
+      printf 'primary and standby DNS are unavailable; preserving recovery assets at %s\n' \
+        "$dns_handoff" >&2
+    fi
+    return 1
+  fi
+
+  if [[ "$mode" != primary ]]; then
+    switch_upgrade_dns_routes primary || return 1
+  fi
+  if ! wait_upgrade_dns_drain 15353; then
+    log "primary DNS is active; standby retained until established TCP connections drain"
+    return 1
+  fi
+  if ! remove_upgrade_dns_handoff_rules "$dns_handoff" 1; then
+    if ! upgrade_dns_answer_ready 53 +notcp example.com "$primary_ip" ||
+       ! upgrade_dns_answer_ready 53 +tcp example.com "$primary_ip"; then
+      systemctl is-active --quiet "$standby_unit" || {
+        printf 'primary and standby DNS are unavailable; preserving recovery assets at %s\n' \
+          "$dns_handoff" >&2
+        return 1
+      }
+      switch_upgrade_dns_routes standby || return 1
+      warn "primary DNS failed during handoff cleanup; retained the active standby"
+    fi
+    return 1
+  fi
+  dns_handoff_active=0
+  (( stop_guard == 0 )) || systemctl stop "${dns_handoff##*/}-guard.service" 2>/dev/null || true
+  systemctl stop "$standby_unit" 2>/dev/null || true
   rm -rf -- "$dns_handoff"
   dns_handoff=""
 }
 
-enable_services() {
-  [[ "$DRY_RUN" == "1" ]] && return 0
-  local ipsec_unit ipsec_enabled=0
-  apply_systemd_ssh_generator_disable
-  apply_runtime_network_settings
-  systemctl daemon-reload
-  systemctl restart systemd-journald
-  journalctl --rotate || true
-  journalctl --vacuum-size=512M || true
-  systemctl enable --now dnscomplex-restore-recovery.service
-  systemctl enable --now dnscomplex-restore-services.service
-  if [[ "$DEPLOY_MODE" == "routeros-policy" ]]; then
-    systemctl enable --now nftables
-  else
-    systemctl enable --now systemd-networkd nftables dnsmasq radvd
-  fi
-  if (( ${keep_live_dataplane:-0} )); then
-    systemctl restart smartdns AdGuardHome
-    systemctl enable --now dnscomplex-web dnscomplex-metrics
-    systemctl restart dnscomplex-web dnscomplex-metrics
-    return
-  fi
-  reload_installer_firewall
-  systemctl enable --now dnscomplex-network-ready
-  # DNS must be available even while the external IPsec readiness job waits.
-  systemctl enable --now smartdns AdGuardHome sing-box xray-dnscomplex
-  systemctl restart smartdns AdGuardHome sing-box xray-dnscomplex
-  systemctl enable --now dnscomplex-ipsec-ifaces
-  for ipsec_unit in strongswan-swanctl strongswan-starter strongswan ipsec; do
-    if systemctl list-unit-files "${ipsec_unit}.service" >/dev/null 2>&1; then
-      if systemctl enable --now "$ipsec_unit" && systemctl restart "$ipsec_unit"; then
-        ipsec_enabled=1
-        break
-      fi
-    fi
-  done
-  [[ "$ipsec_enabled" == "1" ]] || warn "no strongSwan systemd unit found; IPsec may need manual service setup"
-  systemctl enable dnscomplex-ipsec-ready dnscomplex-routing
-  systemctl reset-failed dnscomplex-ipsec-ready dnscomplex-routing
-  systemctl restart dnscomplex-ipsec-ready || warn "selected external IPsec egress is currently unavailable; fail-closed recovery will continue from the health timer"
-  systemctl restart dnscomplex-routing || warn "policy routing is waiting for selected IPsec egress readiness"
-  systemctl enable --now dnscomplex-web
-  systemctl enable --now dnscomplex-metrics
-  systemctl restart dnscomplex-web dnscomplex-metrics
-}
-
-start_installer_timers() {
-  systemctl enable --now \
-    dnscomplex-health.timer \
-    dnscomplex-update.timer \
-    dnscomplex-cn-overrides.timer \
-    dnscomplex-nftset-refresh.timer \
-    dnscomplex-metrics-sample.timer
-  systemctl restart dnscomplex-health.timer \
-    dnscomplex-update.timer \
-    dnscomplex-cn-overrides.timer \
-    dnscomplex-nftset-refresh.timer \
-    dnscomplex-metrics-sample.timer
-  systemctl reset-failed \
-    dnscomplex-health \
-    dnscomplex-update \
-    dnscomplex-cn-overrides \
-    dnscomplex-nftset-refresh \
-    dnscomplex-metrics-sample
-}
-
-validate_rendered_install() {
-  [[ "$DRY_RUN" == "1" ]] && return 0
-  local swan_file=/etc/swanctl/swanctl.conf
-  local -a python_files=(
-    /usr/local/libexec/dnscomplex-operation
-    /usr/local/lib/dnscomplex-config/candidate.py
-    /usr/local/lib/dnscomplex-config/adguard-auth.py
-    /usr/local/lib/dnscomplex-metrics/exporter.py
-    /usr/local/lib/dnscomplex-redact/redact.py
-    /usr/local/lib/dnscomplex-soak/runner.py
-    /usr/local/lib/dnscomplex-web/app.py
-    /usr/local/share/dnscomplex/purevpn/purevpn_server.py
-    /opt/dnscomplex-purevpn-selector/purevpn_probe.py
-    /opt/dnscomplex-purevpn-selector/purevpn_apply.py
-    /opt/dnscomplex-purevpn-selector/purevpn_select.py
-    /opt/dnscomplex-purevpn-selector/purevpn_web.py
-    /usr/local/lib/dnscomplex-xray/render.py
-  )
-  if [[ "$DEPLOY_MODE" == routeros-policy ]]; then
-    python_files+=(/usr/local/lib/dnscomplex-routeros/dns-relay.py)
-  fi
-  local -a unit_files=(
-    /etc/systemd/system/dnscomplex-operation@.service
-    /etc/systemd/system/dnscomplex-operation-recovery@.service
-    /etc/systemd/system/dnscomplex-operation-guard@.service
-    /etc/systemd/system/dnscomplex-operation-guard@.timer
-    /etc/systemd/system/AdGuardHome.service
-    /etc/systemd/system/dnscomplex-cn-overrides.service
-    /etc/systemd/system/dnscomplex-cn-overrides.timer
-    /etc/systemd/system/dnscomplex-health.service
-    /etc/systemd/system/dnscomplex-health.timer
-    /etc/systemd/system/dnscomplex-ipsec-ifaces.service
-    /etc/systemd/system/dnscomplex-ipsec-ready.service
-    /etc/systemd/system/dnscomplex-metrics-sample.service
-    /etc/systemd/system/dnscomplex-metrics-sample.timer
-    /etc/systemd/system/dnscomplex-metrics.service
-    /etc/systemd/system/dnscomplex-network-ready.service
-    /etc/systemd/system/dnscomplex-nftset-refresh.service
-    /etc/systemd/system/dnscomplex-nftset-refresh.timer
-    /etc/systemd/system/dnscomplex-restore-recovery.service
-    /etc/systemd/system/dnscomplex-restore-services.service
-    /etc/systemd/system/dnscomplex-routing.service
-    /etc/systemd/system/dnscomplex-update.service
-    /etc/systemd/system/dnscomplex-update.timer
-    /etc/systemd/system/dnscomplex-web.service
-    /etc/systemd/system/xray-dnscomplex.service
-  )
-
-  log "preflight: validate rendered configuration before service changes"
-  bash -n /usr/local/sbin/dnscomplex
-  python3 -m py_compile "${python_files[@]}"
-  validate_rendered_smartdns
-  /opt/AdGuardHome/AdGuardHome --check-config -c /etc/AdGuardHome/AdGuardHome.yaml
-  sing-box check -c /etc/sing-box/config.json
-  xray run -test -format=json -config /usr/local/etc/xray/config.json
-  nft -c -f /etc/nftables.conf
-  python3 - "$swan_file" <<'PY'
-import pathlib
-import sys
-
-text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
-depth = 0
-quoted = False
-escaped = False
-for char in text:
-    if escaped:
-        escaped = False
-        continue
-    if quoted and char == "\\":
-        escaped = True
-        continue
-    if char == '"':
-        quoted = not quoted
-        continue
-    if quoted:
-        if char == "\n":
-            raise SystemExit("newline inside quoted swanctl value")
-        continue
-    if char == "{":
-        depth += 1
-    elif char == "}":
-        depth -= 1
-        if depth < 0:
-            raise SystemExit("unbalanced swanctl closing brace")
-if quoted or depth:
-    raise SystemExit("unbalanced swanctl configuration")
-for required in ("connections {", "secrets {", "ai {", "cn {"):
-    if required not in text:
-        raise SystemExit(f"missing swanctl section: {required}")
-PY
-  systemd-analyze verify "${unit_files[@]}" smartdns.service sing-box.service
-  log "preflight: rendered configuration valid"
-}
-
-close_existing_lan_alias_before_render() {
-  [[ "$DRY_RUN" == "1" ]] && return 0
-  local helper state config
-  helper=$(target_path /usr/local/libexec/dnscomplex-lan-alias)
-  state=$(target_path /var/lib/dnscomplex/lan-alias.json)
-  config=$(target_path /etc/sing-box/config.json)
-  if [[ -e "$state" || -L "$state" ]]; then
-    [[ -x "$helper" ]] || die "LAN alias ownership state exists but its validator is missing; refusing to replace sing-box config"
-    python3 "$helper" close --config "$config" --state "$state" ||
-      die "could not close and verify LAN alias readiness before replacing configuration"
-  elif [[ -x "$helper" ]]; then
-    # A leftover readiness marker without ownership state is inconsistent. Let
-    # the helper close it before any base renderer can replace its config.
-    python3 "$helper" close --config "$config" --state "$state" ||
-      die "could not close stale LAN alias readiness before replacing configuration"
-  fi
-}
-
 render_all() {
+  render_secret_support
   save_runtime_config
   disable_systemd_ssh_generator
   render_network
@@ -26605,6 +30999,8 @@ render_all() {
   render_local_hosts
   render_smartdns
   render_adguard_auth
+  declare -f smartdns_upstream_line smartdns_upstream_lines smartdns_upstream_cache_path |
+    write_file /usr/local/lib/dnscomplex-config/smartdns-upstreams.sh
   render_adguard
   render_adguard_service
   render_swanctl
@@ -26623,10 +31019,13 @@ render_all() {
   render_ipsec_services
   render_routeros
   render_management_script
-  declare -f stage_upgrade_adguard_data reserve_upgrade_dns_ports start_upgrade_dns_handoff upgrade_dns_answer_ready wait_upgrade_dns \
-    wait_handoff_adguard_dns clear_upgrade_dns_udp wait_upgrade_dns_drain finish_upgrade_dns_handoff cleanup_upgrade_dns_handoff reload_installer_firewall \
-    upgrade_dns_handoff_process_start remove_upgrade_dns_handoff_rules watch_upgrade_dns_handoff start_upgrade_dns_handoff_guard \
-    live_dataplane_unit live_dataplane_ready live_dataplane_archive_matches |
+  declare -f stage_upgrade_adguard_data reserve_upgrade_dns_ports start_upgrade_dns_handoff \
+    upgrade_dns_answer_ready wait_upgrade_dns wait_upgrade_dns_standby wait_handoff_adguard_dns clear_upgrade_dns_udp \
+    wait_upgrade_dns_drain finish_upgrade_dns_handoff upgrade_dns_handoff_process_start \
+    switch_upgrade_dns_routes remove_upgrade_dns_handoff_rules watch_upgrade_dns_handoff \
+    start_upgrade_dns_handoff_guard \
+    cleanup_upgrade_dns_handoff live_dataplane_unit live_dataplane_ready \
+    live_dataplane_archive_matches reload_installer_firewall | \
     write_file /usr/local/lib/dnscomplex-config/dns-handoff.sh
   render_xui_sniffing_repair
   render_egress_probe
@@ -26637,6 +31036,26 @@ render_all() {
   render_purevpn_payload
   render_web_interface
 }
+
+activate_initial_geosite() (
+  local deadline=$((SECONDS + 120)) rc=3 capture
+  local -a status_codes
+  capture=$(mktemp) || return $?
+  trap 'rm -f -- "$capture"' EXIT
+  while ((SECONDS < deadline)); do
+    if DNSCOMPLEX_TIMER_MODE=1 DNSCOMPLEX_OPERATION_NONBLOCKING=1 dnscomplex update-geosite | tee "$capture"; then
+      return 0
+    else
+      status_codes=("${PIPESTATUS[@]}")
+    fi
+    rc=${status_codes[0]}
+    ((status_codes[1] == 0)) || return 1
+    # Retry only a busy response that did not announce an operation.
+    if ((rc != 3)) || [[ -s "$capture" ]]; then return "$rc"; fi
+    sleep 2
+  done
+  return "$rc"
+)
 
 main() {
   case "${1:-}" in
@@ -26649,6 +31068,10 @@ main() {
   validate_config
   require_debian13
   require_root
+  if [[ "$DRY_RUN" != "1" && "$DNSCOMPLEX_WEB_TLS_MODE" == "managed" ]] && \
+     systemctl is-active --quiet dnscomplex-purevpn-https.service; then
+    die "the existing PureVPN HTTPS listener needs external mode and a loopback upstream before migration"
+  fi
   acquire_installer_maintenance_lock
   validate_adguard_bootstrap_password
   keep_live_dataplane=0
@@ -26669,9 +31092,8 @@ main() {
     validate_rendered_install
     release_installer_maintenance_lock
     enable_services
-    # The live geosite transaction can start its own standby DNS listeners.
     finish_upgrade_dns_handoff
-    DNSCOMPLEX_TIMER_MODE=1 dnscomplex update-geosite
+    activate_initial_geosite
     start_installer_timers
     dnscomplex watchdog || warn "runtime remains degraded after installation; health timer will continue bounded recovery"
     DNSCOMPLEX_TIMER_MODE=1 dnscomplex refresh-nftsets
