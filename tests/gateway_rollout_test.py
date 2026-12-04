@@ -377,11 +377,16 @@ print(json.dumps(response))
         result = self._run(allowlist, timeout=1)
         self.assertEqual(result['items'][0]['state'], 'running')
         child_pid = int(self.child_pid.read_text())
+        child_stat = Path(f'/proc/{child_pid}/stat')
         child_alive = True
         for _ in range(20):
             try:
                 os.kill(child_pid, 0)
-            except ProcessLookupError:
+                # A container's PID 1 may leave an already exited child unreaped.
+                if child_stat.is_file() and child_stat.read_text().rsplit(')', 1)[1].split()[0] == 'Z':
+                    child_alive = False
+                    break
+            except (ProcessLookupError, FileNotFoundError):
                 child_alive = False
                 break
             time.sleep(0.05)
