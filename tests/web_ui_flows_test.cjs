@@ -363,7 +363,10 @@ async function main() {
       await refreshed;
       const submitted = page.waitForRequest(request => request.url().endsWith('/api/purevpn/test'));
       await page.locator('#purevpnTestAll').click();
-      assert.deepEqual((await submitted).postDataJSON(), {profile:'cn', services:['openai','claude'], scope:'all'});
+      const request = await submitted;
+      assert.equal(await request.headerValue('content-type'), 'application/json');
+      assert.equal(await request.headerValue('x-dnscomplex-purevpn'), '1');
+      assert.deepEqual(request.postDataJSON(), {profile:'cn', services:['openai','claude'], scope:'all'});
       await page.waitForFunction(() => document.querySelector('#purevpnProgress').textContent.includes('1／2'));
     });
 

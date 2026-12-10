@@ -2,7 +2,7 @@
 set -euo pipefail
 IFS=$'\n\t'
 
-DNSCOMPLEX_VERSION="0.4.1"
+DNSCOMPLEX_VERSION="0.4.2"
 DNSCOMPLEX_ROOT="${DNSCOMPLEX_ROOT:-}"
 CONFIG_PATH=""
 DRY_RUN=0
@@ -26709,12 +26709,13 @@ function clearPendingOperation() {
 }
 
 async function api(path, opts={}) {
-  const headers = {'content-type':'application/json', ...opts.headers};
+  const headers = new Headers(opts.headers);
+  if (!headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
   const durable = opts.method === 'POST' && (durablePaths.has(path) ||
     (path === '/api/action' && durableActions.has(JSON.parse(opts.body || '{}').action)));
   if (durable) {
     const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
-    headers['Idempotency-Key'] = id;
+    headers.set('Idempotency-Key', id);
     localStorage.setItem('dnscomplexOperation', id);
     localStorage.setItem('dnscomplexOperationStarted', String(Date.now()));
   }

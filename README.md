@@ -21,7 +21,7 @@
   - `vlan-gateway`: transit/LAN VLAN mode
 - Included example config: `examples/routeros-policy.config.env`
 
-Current version: **v0.4.1**. See the [release and upgrade notes](docs/releases/v0.4.1.md).
+Current version: **v0.4.2**. See the [release and upgrade notes](docs/releases/v0.4.2.md).
 
 ## Repository Layout
 
