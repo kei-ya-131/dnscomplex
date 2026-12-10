@@ -107,7 +107,11 @@ async function main() {
 
   try {
     const appPath = runDryRun(path.join(tempRoot, 'root'));
-    const html = extractRenderedHtml(appPath);
+    const selector = await fs.readFile(path.join(tempRoot, 'root/opt/dnscomplex-purevpn-selector/purevpn_selector.html'), 'utf8');
+    const login = '<details id="purevpnLogin"><summary>PureVPN</summary>' +
+      '<iframe id="purevpnLoginFrame" data-src="/purevpn/"></iframe></details>';
+    const html = extractRenderedHtml(appPath).replace('<!-- PUREVPN_SELECTOR -->',
+      selector.replace('<!-- PUREVPN_LOGIN -->', login));
     const launchOptions = {headless: true};
     if (process.env.DNSCOMPLEX_UI_CHROMIUM) {
       launchOptions.executablePath = path.resolve(process.env.DNSCOMPLEX_UI_CHROMIUM);
@@ -152,6 +156,17 @@ async function main() {
         return route.fulfill(jsonResponse({connections: [], sampled_at: 1796300000, source: 'fixture', truncated: false}));
       }
       if (url.pathname === '/api/config') return route.fulfill(jsonResponse({AI_EGRESS_MODE: 'ipsec', CN_EGRESS_MODE: 'ipsec'}));
+      if (url.pathname === '/api/purevpn/catalog') return route.fulfill(jsonResponse({
+        services: [{id:'openai', label:'OpenAI'}, {id:'claude', label:'Claude'}],
+        candidates: [{profile:'ai', region:'US', hostname:'ai.example'},
+          {profile:'cn', region:'CN', hostname:'cn.example'}]
+      }));
+      if (url.pathname === '/api/purevpn/test') return route.fulfill(jsonResponse({
+        job_id:'f'.repeat(32), total:2, estimate_seconds:170
+      }, 202));
+      if (url.pathname === '/api/purevpn/status') return route.fulfill(jsonResponse(url.searchParams.has('job_id')
+        ? {state:'testing', completed:1, total:2, estimate_seconds:85, message:'fixture running'}
+        : {state:'idle'}));
       if (url.pathname === '/api/domains') return route.fulfill(jsonResponse({sections: [], text: ''}));
       if (url.pathname === '/api/metrics/history') {
         return route.fulfill(jsonResponse({samples: [
@@ -335,6 +350,21 @@ async function main() {
       const size320 = await page.evaluate(() => ({width: document.documentElement.scrollWidth}));
       assert.ok(size320.width <= 320, `320px horizontal overflow ${size320.width}`);
       await captureScreenshot('mobile-split-320.png');
+    });
+
+    await check('PureVPN hash entry and CN all-node test show progress', async () => {
+      await page.setViewportSize({width: 1440, height: 900});
+      await page.goto(`${ORIGIN}/?purevpn-fixture#split`);
+      await page.locator('#purevpnServices input[value="claude"]').check();
+      assert.equal(await page.locator('#purevpnLoginFrame').getAttribute('src'), null);
+      await page.locator('#purevpnTabCn').click();
+      const refreshed = page.waitForResponse(response => response.url().endsWith('/api/purevpn/catalog'));
+      await page.locator('#purevpnRefresh').click();
+      await refreshed;
+      const submitted = page.waitForRequest(request => request.url().endsWith('/api/purevpn/test'));
+      await page.locator('#purevpnTestAll').click();
+      assert.deepEqual((await submitted).postDataJSON(), {profile:'cn', services:['openai','claude'], scope:'all'});
+      await page.waitForFunction(() => document.querySelector('#purevpnProgress').textContent.includes('1／2'));
     });
 
     await check('503 health/API errors remain visible without false healthy state', async () => {

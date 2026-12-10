@@ -9,9 +9,10 @@
 	tls internal
 	header {
 		Cache-Control "no-store"
-		Referrer-Policy "no-referrer"
 		X-Content-Type-Options "nosniff"
 	}
+	@purevpn_paths path /purevpn /purevpn/*
+	header @purevpn_paths Referrer-Policy "no-referrer"
 	route {
 		@outside not remote_ip {$PUREVPN_LAN_CIDR}
 		respond @outside 403
@@ -40,8 +41,10 @@
 			}
 		}
 		handle {
-			header Content-Security-Policy "frame-ancestors 'none'; base-uri 'none'"
+			@outsideAdGuard not path /adguard /adguard/*
+			header @outsideAdGuard Content-Security-Policy "frame-ancestors 'none'; base-uri 'none'"
 			reverse_proxy {$PUREVPN_WEB_UPSTREAM} {
+				header_down Referrer-Policy same-origin
 				header_down Set-Cookie "^(dnscomplex_session=.*)$" "$1; Secure"
 			}
 		}

@@ -1,7 +1,9 @@
 [Unit]
 Description=Private HTTPS entry for dnscomplex PureVPN login
 Requires=dnscomplex-purevpn.service
-After=dnscomplex-purevpn.service
+Wants=network-online.target
+After=dnscomplex-purevpn.service network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=notify
@@ -14,6 +16,7 @@ Environment=XDG_DATA_HOME=/var/lib/dnscomplex-purevpn-tls
 Environment=XDG_CONFIG_HOME=/var/lib/dnscomplex-purevpn-tls
 ExecStart=/opt/dnscomplex-purevpn/caddy run --config /etc/dnscomplex-purevpn/Caddyfile --adapter caddyfile
 Restart=on-failure
+RestartSec=5s
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes

@@ -21,7 +21,7 @@
   - `vlan-gateway`: transit/LAN VLAN mode
 - Included example config: `examples/routeros-policy.config.env`
 
-Current version: **v0.4.0**. See the [release and upgrade notes](docs/releases/v0.4.0.md).
+Current version: **v0.4.1**. See the [release and upgrade notes](docs/releases/v0.4.1.md).
 
 ## Repository Layout
 
@@ -208,7 +208,7 @@ gateway and system DNS unchanged.
 
 ### GitHub-managed components
 
-Clean installs use checksum-verified Debian amd64/arm64 assets for sing-box 1.14.0, SmartDNS Release48.4, AdGuard Home v0.107.79 and Xray v26.3.27. The installer rejects an unsupported architecture or a checksum mismatch before installing the affected asset. The locked combination has passed Debian 13 amd64 clean installation, upgrade from v0.3.1, rollback and service-binary tests. The arm64 assets are pinned. Runtime acceptance for arm64 remains pending.
+Clean installs use checksum-verified Debian amd64/arm64 assets for sing-box 1.14.0, SmartDNS Release48.4, AdGuard Home v1.0.2 and Xray v26.3.27. The installer rejects an unsupported architecture or a checksum mismatch before installing the affected asset.
 
 `update-software` updates `sing-box`, `SmartDNS`, `AdGuard Home`, and `Xray-core`. Run it as root only after reviewing the selected upstream releases:
 

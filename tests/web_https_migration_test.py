@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Management transport contracts on emitted source and loopback-only HTTP."""
 from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import os
 from pathlib import Path
 import re
@@ -52,9 +53,47 @@ class WebTransport(unittest.TestCase):
         self.assertEqual(request('GET', '/login', proxy)[0], 200)
         password = b'username=admin&password=fixture-password'
         self.assertEqual(request('POST', '/login', proxy, password)[0], 403)
+        self.assertEqual(request('POST', '/login', dict(proxy, Origin='null'), password)[0], 403)
         accepted = request('POST', '/login', dict(proxy, Origin='https://192.0.2.10:8443'), password)
         self.assertEqual(accepted[0], 303)
         self.assertIn('Secure; HttpOnly; SameSite=Strict', accepted[1])
+
+    def test_same_origin_https_adguard_login_reaches_upstream(self):
+        requests = []
+
+        class AdGuard(BaseHTTPRequestHandler):
+            def do_POST(self):
+                requests.append((self.path, self.rfile.read(int(self.headers['Content-Length']))))
+                self.send_response(204)
+                self.end_headers()
+
+            def log_message(self, *_args):
+                pass
+
+        upstream = HTTPServer(('127.0.0.1', 0), AdGuard)
+        server = self.web.BoundedHTTPServer(('127.0.0.1', 0), self.web.Handler)
+        server.require_https_proxy = True
+        for instance in (upstream, server):
+            thread = threading.Thread(target=instance.serve_forever, daemon=True)
+            thread.start()
+            self.addCleanup(instance.server_close)
+            self.addCleanup(thread.join, 2)
+            self.addCleanup(instance.shutdown)
+
+        def request(origin):
+            connection = HTTPConnection('127.0.0.1', server.server_port, timeout=3)
+            try:
+                connection.request('POST', '/adguard/control/login', b'{}', {
+                    'Host': '192.0.2.10:8443', 'X-Forwarded-Proto': 'https', 'Origin': origin})
+                return connection.getresponse().status
+            finally:
+                connection.close()
+
+        with patch.object(self.web.Handler, 'authed', return_value=True), \
+             patch.object(self.web, 'ADGUARD_UPSTREAM', upstream.server_address):
+            self.assertEqual(request('http://192.0.2.10:8443'), 403)
+            self.assertEqual(request('https://192.0.2.10:8443'), 204)
+        self.assertEqual(requests, [('/control/login', b'{}')])
 
     def test_installer_emits_scoped_caddy_proxy_and_credential_free_redirect(self):
         config = self.root / 'config.env'
@@ -69,8 +108,24 @@ class WebTransport(unittest.TestCase):
         content = caddy.read_text()
         for directive in ('tls internal', 'reverse_proxy 127.0.0.1:8088', 'method GET HEAD', '426', 'remote_ip'):
             self.assertIn(directive, content)
+        self.assertIn('Referrer-Policy "same-origin"', content)
+        self.assertNotIn('Referrer-Policy "no-referrer"', content)
         unit = (emitted / 'etc/systemd/system/dnscomplex-web-https.service').read_text()
         self.assertIn('Environment=HOME=/var/lib/dnscomplex-web-tls', unit)
+        relay = (emitted / 'usr/local/share/dnscomplex/purevpn/relay.Caddyfile').read_text()
+        self.assertIn('@purevpn_paths path /purevpn /purevpn/*', relay)
+        self.assertIn('header @purevpn_paths Referrer-Policy "no-referrer"', relay)
+        self.assertEqual(relay.count('Referrer-Policy "no-referrer"'), 1)
+        self.assertIn('reverse_proxy {$PUREVPN_WEB_UPSTREAM} {\n\t\t\t\theader_down Referrer-Policy same-origin', relay)
+        self.assertIn('@outsideAdGuard not path /adguard /adguard/*', relay)
+        self.assertIn('header @outsideAdGuard Content-Security-Policy', relay)
+        portal_dir = emitted / 'usr/local/share/dnscomplex/purevpn'
+        portal = (portal_dir / 'install-portal.sh').read_text()
+        self.assertIn('PUREVPN_WEB_UPSTREAM=127.0.0.1:{web_port}', portal)
+        self.assertIn('check(\'/login\', 200)', portal)
+        portal_unit = (portal_dir / 'dnscomplex-purevpn-https.service').read_text()
+        for directive in ('Wants=network-online.target', 'RestartSec=5s', 'StartLimitIntervalSec=0'):
+            self.assertIn(directive, portal_unit)
 
     def test_preflight_requires_the_private_caddy_unit_only_in_managed_mode(self):
         source = (ROOT / 'install.sh').read_text()

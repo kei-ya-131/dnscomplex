@@ -2,7 +2,7 @@
 set -euo pipefail
 IFS=$'\n\t'
 
-DNSCOMPLEX_VERSION="0.4.0"
+DNSCOMPLEX_VERSION="0.4.1"
 DNSCOMPLEX_ROOT="${DNSCOMPLEX_ROOT:-}"
 CONFIG_PATH=""
 DRY_RUN=0
@@ -1118,8 +1118,8 @@ download_install_asset() {
     smartdns/arm64) asset=aarch64; digest=2effd18abaa7b8a5e30a66bb087b8429ceb87cf1ee37b06571362cdc17dab229 ;;
     sing-box/amd64) digest=84035ea7eb85570830af77801e8e949d3769dd23bbcacce08df3bfde1945f299 ;;
     sing-box/arm64) digest=80378caee6f5fdc0557f9aad0c3ade9341a4a4a66e3755c9f0d228c3d697f6e7 ;;
-    adguardhome/amd64) digest=c48f4a43000665484c5ec28177de11a004759b620dae8f77b2aabefc9ef3687f ;;
-    adguardhome/arm64) digest=3f7893c18e8aaadc456d0452839190561c306ca95175a2254958be80a769c1ae ;;
+    adguardhome/amd64) digest=65272303eebdbf85f12a752e3c6e779c2761aa77f98ee03f9ff20134314fec2c ;;
+    adguardhome/arm64) digest=811d8c8a0ef66cc2950b98b0becf62d2f065b0306d2d8b5fba4f60c763ea0835 ;;
     xray/amd64) asset=64; digest=23cd9af937744d97776ee35ecad4972cf4b2109d1e0fe6be9930467608f7c8ae ;;
     xray/arm64) asset=arm64-v8a; digest=4d30283ae614e3057f730f67cd088a42be6fdf91f8639d82cb69e48cde80413c ;;
     *) die "no locked install asset for $component/$arch" ;;
@@ -1127,7 +1127,7 @@ download_install_asset() {
   case "$component" in
     smartdns) url="pymumu/smartdns/releases/download/Release48.4/smartdns.1.2026.08.05-0921.$asset-debian-all.deb" ;;
     sing-box) url="SagerNet/sing-box/releases/download/v1.14.0/sing-box_1.14.0_linux_${arch}.deb" ;;
-    adguardhome) url="AdguardTeam/AdGuardHome/releases/download/v0.107.79/AdGuardHome_linux_${arch}.tar.gz" ;;
+    adguardhome) url="AdguardTeam/AdGuardHome/releases/download/v1.0.2/AdGuardHome_linux_${arch}.tar.gz" ;;
     xray) url="XTLS/Xray-core/releases/download/v26.3.27/Xray-linux-$asset.zip" ;;
   esac
   curl_bounded -fsSL -o "$output" "https://github.com/$url" || return 1
@@ -24597,10 +24597,6 @@ DNSCOMPLEX_PUREVPN_PUREVPN_SELECT_PY
     <button type="button" role="tab" id="purevpnTabCn" aria-controls="purevpnPanel" aria-selected="false" data-purevpn-profile="cn">CN 出口</button>
   </div>
   <div id="purevpnPanel" role="tabpanel" aria-labelledby="purevpnTabAi" tabindex="0">
-    <div id="purevpnNotice" class="help-card" role="status" aria-live="polite" style="margin-top:12px">
-      <h3 id="purevpnStatusTitle">正在讀取節點清單…</h3>
-      <p id="purevpnStatusText">讀取完成後可按地區和城市篩選。</p>
-    </div>
     <div class="summary-grid" style="margin-top:12px">
       <div class="summary-card"><small>目前節點</small><strong id="purevpnCurrent" style="font-size:16px">讀取中…</strong><small id="purevpnCurrentMode"></small></div>
       <div class="summary-card"><small>測試狀態</small><strong id="purevpnState" style="font-size:16px">尚未測試</strong><small id="purevpnCollectedAt">清單時間：讀取中…</small></div>
@@ -24619,6 +24615,10 @@ DNSCOMPLEX_PUREVPN_PUREVPN_SELECT_PY
       <button type="button" id="purevpnTestAll">實測全部節點（AI／CN）</button>
       <button type="button" id="purevpnShowAll" aria-pressed="false">顯示全部候選</button>
       <span class="form-hint" id="purevpnTestHint"></span>
+    </div>
+    <div id="purevpnNotice" class="help-card" role="status" aria-live="polite" style="margin-top:12px">
+      <h3 id="purevpnStatusTitle">正在讀取節點清單…</h3>
+      <p id="purevpnStatusText">讀取完成後可按地區和城市篩選。</p>
     </div>
     <div id="purevpnProgress" class="purevpn-progress" aria-live="polite"></div>
     <div id="purevpnTableWrap" style="overflow-x:auto">
@@ -24683,12 +24683,15 @@ DNSCOMPLEX_PUREVPN_PUREVPN_SELECT_PY
   function saveServices() {
     try { localStorage.setItem(`purevpn-services-${profile}`, JSON.stringify(selectedServices())); } catch { /* Storage can be disabled. */ }
   }
-  function restoreServices() {
+  function savedAiServices() {
     let saved = [];
-    try { saved = JSON.parse(localStorage.getItem(`purevpn-services-${profile}`) || '[]'); } catch { saved = []; }
-    const allowed = new Set((catalog?.services || []).map((service) => service.id));
-    const choices = saved.filter((service) => allowed.has(service));
-    if (!choices.length && profile === 'ai') choices.push('openai');
+    try { saved = JSON.parse(localStorage.getItem('purevpn-services-ai') || '[]'); } catch { /* Storage can be disabled. */ }
+    const available = (catalog?.services || []).map((service) => service.id);
+    const choices = Array.isArray(saved) ? available.filter((service) => saved.includes(service)) : [];
+    return choices.length ? choices : available.filter((service) => service === 'openai');
+  }
+  function restoreServices() {
+    const choices = savedAiServices();
     $('purevpnServices').querySelectorAll('input[type="checkbox"]').forEach((input) => { input.checked = choices.includes(input.value); });
   }
   function saveFilters() {
@@ -24894,10 +24897,14 @@ DNSCOMPLEX_PUREVPN_PUREVPN_SELECT_PY
     throw new Error('背景工作仍在進行，請稍後刷新狀態。');
   }
   async function runTest(scope) {
+    if (!catalog || busy) {
+      if (!catalog) setNotice('節點清單未就緒', '請先重新讀取清單。');
+      return;
+    }
     const candidatesToTest = scope === 'filtered' ? filteredCandidates().map((node) => node.hostname) :
       [...root.querySelectorAll('input[name="purevpnNode"]:checked')].map((node) => node.value);
     if (scope !== 'all' && !candidatesToTest.length) { setNotice('未選節點', '請先選擇節點，或調整地區／城市篩選。'); return; }
-    const services = profile === 'ai' || scope === 'all' ? selectedServices() : [];
+    const services = profile === 'ai' ? selectedServices() : (scope === 'all' ? savedAiServices() : []);
     if ((profile === 'ai' || scope === 'all') && !services.length) { setNotice('未選實測服務', '請在 AI 出口選擇至少一項服務。'); return; }
     setBusy(true);
     report = {state:'testing', results:[], recommended:null};
@@ -24931,8 +24938,8 @@ DNSCOMPLEX_PUREVPN_PUREVPN_SELECT_PY
         setNotice(statusLabels[next?.state] || '實測失敗', next?.message || '實測未完成，原設定不變。');
       }
     } catch (error) {
-      setNotice('實測失敗', `${error.message || '請稍後重試。'} 原設定未變更。`);
       try { await loadStatus(); } catch { /* Preserve the original failure message. */ }
+      setNotice('實測失敗', `${error.message || '請稍後重試。'} 原設定未變更。`);
     } finally { setBusy(false); }
   }
   async function applySelected() {
@@ -24995,10 +25002,6 @@ DNSCOMPLEX_PUREVPN_PUREVPN_SELECT_PY
       if (event.origin !== location.origin || event.source !== loginFrame.contentWindow) return;
       const height = event.data?.purevpnPanelHeight;
       if (Number.isInteger(height) && height > 0 && height < 2000) loginFrame.style.height = `${height}px`;
-    });
-    if (location.hash === '#split') document.addEventListener('DOMContentLoaded', () => {
-      document.querySelector('[data-tab="split"]')?.click();
-      login.open = true;
     });
   }
   window.setInterval(() => {
@@ -25136,7 +25139,9 @@ DNSCOMPLEX_PUREVPN_DNSCOMPLEX_PUREVPN_SERVICE
 [Unit]
 Description=Private HTTPS entry for dnscomplex PureVPN login
 Requires=dnscomplex-purevpn.service
-After=dnscomplex-purevpn.service
+Wants=network-online.target
+After=dnscomplex-purevpn.service network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=notify
@@ -25149,6 +25154,7 @@ Environment=XDG_DATA_HOME=/var/lib/dnscomplex-purevpn-tls
 Environment=XDG_CONFIG_HOME=/var/lib/dnscomplex-purevpn-tls
 ExecStart=/opt/dnscomplex-purevpn/caddy run --config /etc/dnscomplex-purevpn/Caddyfile --adapter caddyfile
 Restart=on-failure
+RestartSec=5s
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
@@ -25221,6 +25227,7 @@ test -f /opt/dnscomplex-purevpn-selector/purevpn_web.py
 python3 -c 'import bcrypt'
 web_origin="http://$lan_ip:$web_port"
 https_origin="https://$lan_ip:8443"
+web_upstream="127.0.0.1:$web_port"
 base=/opt/dnscomplex-purevpn
 config=/etc/dnscomplex-purevpn
 link=/etc/dnscomplex/purevpn-login-url
@@ -25232,7 +25239,21 @@ for unit in "${units[@]}"; do [[ ! -e "/etc/systemd/system/$unit" ]]; done
 [[ ! -L "$node_modules" ]]
 ! getent passwd dnscomplex-purevpn >/dev/null
 systemctl is-active --quiet dnscomplex-web
-curl -fsS --max-time 5 "$web_origin/login" -o /dev/null
+python3 - "$lan_ip" "$web_port" <<'PY_CONFIG'
+from pathlib import Path
+import sys
+
+sys.path.insert(0, '/usr/local/lib/dnscomplex-config')
+from secret_store import read_config
+
+config = read_config(Path('/etc/dnscomplex/config.env'))
+if (config.get('DNSCOMPLEX_WEB_TLS_MODE'), config.get('DNSCOMPLEX_WEB_LISTEN'),
+        config.get('DNSCOMPLEX_WEB_PORT'), config.get('DNSCOMPLEX_WEB_HTTPS_PORT')) != (
+        'external', sys.argv[1], sys.argv[2], '8443'):
+    raise SystemExit('Configure dnscomplex external HTTPS with the selected LAN address and ports first')
+PY_CONFIG
+curl --noproxy '*' -fsS --max-time 5 -H "Host: $lan_ip:8443" -H 'X-Forwarded-Proto: https' \
+  "http://$web_upstream/login" -o /dev/null
 backup=$(mktemp -d /var/backups/dnscomplex-purevpn.XXXXXX)
 web_changed=0
 rollback() {
@@ -25278,7 +25299,7 @@ hashed = bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()
 ip, cidr, web_port = sys.argv[2:5]
 (folder / 'portal.env').write_text(
     f"PUREVPN_PORTAL_HASH='{hashed}'\nPUREVPN_BIND_IPV4={ip}\nPUREVPN_LAN_CIDR={cidr}\n"
-    f"PUREVPN_HTTPS_ORIGIN=https://{ip}:8443\nPUREVPN_WEB_UPSTREAM={ip}:{web_port}\n"
+    f"PUREVPN_HTTPS_ORIGIN=https://{ip}:8443\nPUREVPN_WEB_UPSTREAM=127.0.0.1:{web_port}\n"
 )
 (folder / 'origin.env').write_text(f'PUREVPN_HTTPS_ORIGIN=https://{ip}:8443\n')
 PY
@@ -25319,6 +25340,7 @@ def check(path, code, headers=None, method=None):
     if actual != code:
         raise RuntimeError(f'{path}: expected HTTP {code}, got {actual}')
     print(path, actual)
+check('/login', 200)
 check('/purevpn/', 401)
 check('/purevpn/', 200, {'Authorization': auth})
 check('/purevpn/status', 200, {'Authorization': auth})
@@ -25351,9 +25373,10 @@ DNSCOMPLEX_PUREVPN_INSTALL_PORTAL_SH
 	tls internal
 	header {
 		Cache-Control "no-store"
-		Referrer-Policy "no-referrer"
 		X-Content-Type-Options "nosniff"
 	}
+	@purevpn_paths path /purevpn /purevpn/*
+	header @purevpn_paths Referrer-Policy "no-referrer"
 	route {
 		@outside not remote_ip {$PUREVPN_LAN_CIDR}
 		respond @outside 403
@@ -25382,8 +25405,10 @@ DNSCOMPLEX_PUREVPN_INSTALL_PORTAL_SH
 			}
 		}
 		handle {
-			header Content-Security-Policy "frame-ancestors 'none'; base-uri 'none'"
+			@outsideAdGuard not path /adguard /adguard/*
+			header @outsideAdGuard Content-Security-Policy "frame-ancestors 'none'; base-uri 'none'"
 			reverse_proxy {$PUREVPN_WEB_UPSTREAM} {
+				header_down Referrer-Policy same-origin
 				header_down Set-Cookie "^(dnscomplex_session=.*)$" "$1; Secure"
 			}
 		}
@@ -25949,7 +25974,7 @@ $management_origin {
   tls internal
   header {
     Cache-Control "no-store"
-    Referrer-Policy "no-referrer"
+    Referrer-Policy "same-origin"
     X-Content-Type-Options "nosniff"
   }
   route {
@@ -28466,7 +28491,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get("Sec-Fetch-Site") in ("cross-site", "same-site"):
             self.send_json({"error": "cross-origin AdGuard request"}, 403)
             return
-        origin = "http://" + self.headers.get("Host", "")
+        origin = getattr(self, "management_origin", "http://" + self.headers.get("Host", ""))
         if self.command in ADGUARD_WRITE_METHODS and self.headers.get_all("Origin") != [origin]:
             self.send_json({"error": "invalid AdGuard origin"}, 403)
             return

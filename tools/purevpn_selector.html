@@ -29,10 +29,6 @@
     <button type="button" role="tab" id="purevpnTabCn" aria-controls="purevpnPanel" aria-selected="false" data-purevpn-profile="cn">CN 出口</button>
   </div>
   <div id="purevpnPanel" role="tabpanel" aria-labelledby="purevpnTabAi" tabindex="0">
-    <div id="purevpnNotice" class="help-card" role="status" aria-live="polite" style="margin-top:12px">
-      <h3 id="purevpnStatusTitle">正在讀取節點清單…</h3>
-      <p id="purevpnStatusText">讀取完成後可按地區和城市篩選。</p>
-    </div>
     <div class="summary-grid" style="margin-top:12px">
       <div class="summary-card"><small>目前節點</small><strong id="purevpnCurrent" style="font-size:16px">讀取中…</strong><small id="purevpnCurrentMode"></small></div>
       <div class="summary-card"><small>測試狀態</small><strong id="purevpnState" style="font-size:16px">尚未測試</strong><small id="purevpnCollectedAt">清單時間：讀取中…</small></div>
@@ -51,6 +47,10 @@
       <button type="button" id="purevpnTestAll">實測全部節點（AI／CN）</button>
       <button type="button" id="purevpnShowAll" aria-pressed="false">顯示全部候選</button>
       <span class="form-hint" id="purevpnTestHint"></span>
+    </div>
+    <div id="purevpnNotice" class="help-card" role="status" aria-live="polite" style="margin-top:12px">
+      <h3 id="purevpnStatusTitle">正在讀取節點清單…</h3>
+      <p id="purevpnStatusText">讀取完成後可按地區和城市篩選。</p>
     </div>
     <div id="purevpnProgress" class="purevpn-progress" aria-live="polite"></div>
     <div id="purevpnTableWrap" style="overflow-x:auto">
@@ -115,12 +115,15 @@
   function saveServices() {
     try { localStorage.setItem(`purevpn-services-${profile}`, JSON.stringify(selectedServices())); } catch { /* Storage can be disabled. */ }
   }
-  function restoreServices() {
+  function savedAiServices() {
     let saved = [];
-    try { saved = JSON.parse(localStorage.getItem(`purevpn-services-${profile}`) || '[]'); } catch { saved = []; }
-    const allowed = new Set((catalog?.services || []).map((service) => service.id));
-    const choices = saved.filter((service) => allowed.has(service));
-    if (!choices.length && profile === 'ai') choices.push('openai');
+    try { saved = JSON.parse(localStorage.getItem('purevpn-services-ai') || '[]'); } catch { /* Storage can be disabled. */ }
+    const available = (catalog?.services || []).map((service) => service.id);
+    const choices = Array.isArray(saved) ? available.filter((service) => saved.includes(service)) : [];
+    return choices.length ? choices : available.filter((service) => service === 'openai');
+  }
+  function restoreServices() {
+    const choices = savedAiServices();
     $('purevpnServices').querySelectorAll('input[type="checkbox"]').forEach((input) => { input.checked = choices.includes(input.value); });
   }
   function saveFilters() {
@@ -326,10 +329,14 @@
     throw new Error('背景工作仍在進行，請稍後刷新狀態。');
   }
   async function runTest(scope) {
+    if (!catalog || busy) {
+      if (!catalog) setNotice('節點清單未就緒', '請先重新讀取清單。');
+      return;
+    }
     const candidatesToTest = scope === 'filtered' ? filteredCandidates().map((node) => node.hostname) :
       [...root.querySelectorAll('input[name="purevpnNode"]:checked')].map((node) => node.value);
     if (scope !== 'all' && !candidatesToTest.length) { setNotice('未選節點', '請先選擇節點，或調整地區／城市篩選。'); return; }
-    const services = profile === 'ai' || scope === 'all' ? selectedServices() : [];
+    const services = profile === 'ai' ? selectedServices() : (scope === 'all' ? savedAiServices() : []);
     if ((profile === 'ai' || scope === 'all') && !services.length) { setNotice('未選實測服務', '請在 AI 出口選擇至少一項服務。'); return; }
     setBusy(true);
     report = {state:'testing', results:[], recommended:null};
@@ -363,8 +370,8 @@
         setNotice(statusLabels[next?.state] || '實測失敗', next?.message || '實測未完成，原設定不變。');
       }
     } catch (error) {
-      setNotice('實測失敗', `${error.message || '請稍後重試。'} 原設定未變更。`);
       try { await loadStatus(); } catch { /* Preserve the original failure message. */ }
+      setNotice('實測失敗', `${error.message || '請稍後重試。'} 原設定未變更。`);
     } finally { setBusy(false); }
   }
   async function applySelected() {
@@ -427,10 +434,6 @@
       if (event.origin !== location.origin || event.source !== loginFrame.contentWindow) return;
       const height = event.data?.purevpnPanelHeight;
       if (Number.isInteger(height) && height > 0 && height < 2000) loginFrame.style.height = `${height}px`;
-    });
-    if (location.hash === '#split') document.addEventListener('DOMContentLoaded', () => {
-      document.querySelector('[data-tab="split"]')?.click();
-      login.open = true;
     });
   }
   window.setInterval(() => {

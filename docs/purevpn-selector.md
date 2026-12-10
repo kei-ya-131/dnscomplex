@@ -6,14 +6,16 @@
 
 在安裝 dnscomplex 的 Debian 主機上，準備 Chromium、Xvfb（含 `xvfb-run`）、xauth、x11vnc、websockify、noVNC、Node.js、`python3-bcrypt`、slirp4netns，以及已核對來源的 Caddy 執行檔與 Playwright `node_modules`。本頁的啟用腳本使用系統 Chromium。現有 PureVPN 服務已啟用時，保留原來的登入設定和工作階段。
 
-新裝入口由 root 執行，代入本機管理 IPv4、管理子網和兩個相依檔案的路徑。管理頁使用自訂 HTTP 埠時，把該埠作為最後一個參數，預設為 8088。
+先以 `DNSCOMPLEX_WEB_TLS_MODE=external`、本機管理 IPv4 及 HTTPS 埠 `8443` 安裝或設定 dnscomplex。新裝入口由 root 執行，代入本機管理 IPv4、管理子網和兩個相依檔案的路徑。私有的 loopback HTTP 上游預設埠為 8088，使用自訂埠時把該埠作為最後一個參數。
 
 ```sh
 /usr/local/share/dnscomplex/purevpn/install-portal.sh \
   "$LAN_IPV4" "$LAN_CIDR" "$CADDY_BINARY" "$PLAYWRIGHT_NODE_MODULES"
 ```
 
-入口預設為 LAN 上的 HTTPS 8443。管理裝置須信任本機 Caddy CA。入口使用獨立的 `operator` 帳號，密碼由部署主機在 `/etc/dnscomplex-purevpn/operator-password` 產生，只有 root 可讀。純 HTTP 的管理頁會提供 HTTPS 入口連結。
+入口部署在 LAN 上的 HTTPS 8443。管理裝置須信任本機 Caddy CA。PureVPN 登入框使用獨立的 `operator` 帳號，密碼由部署主機在 `/etc/dnscomplex-purevpn/operator-password` 產生，只有 root 可讀。從分流頁手動展開登入框後才載入入口。
+
+現有入口升級時，以 `/usr/local/share/dnscomplex/purevpn/relay.Caddyfile` 和同目錄的 `dnscomplex-purevpn-https.service` 為新版範本，比對現行 Caddyfile 及 systemd 設定。保留原有代理參數、憑證及登入資料。管理上游應為 `127.0.0.1:<DNSCOMPLEX_WEB_PORT>`。檢驗代理設定及 HTTPS 登入後，再確認 `/adguard/` 同源內嵌及 `/purevpn/` 的登入挑戰。
 
 ## 選點與套用
 

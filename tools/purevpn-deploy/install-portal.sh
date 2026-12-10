@@ -32,6 +32,7 @@ test -f /opt/dnscomplex-purevpn-selector/purevpn_web.py
 python3 -c 'import bcrypt'
 web_origin="http://$lan_ip:$web_port"
 https_origin="https://$lan_ip:8443"
+web_upstream="127.0.0.1:$web_port"
 base=/opt/dnscomplex-purevpn
 config=/etc/dnscomplex-purevpn
 link=/etc/dnscomplex/purevpn-login-url
@@ -43,7 +44,21 @@ for unit in "${units[@]}"; do [[ ! -e "/etc/systemd/system/$unit" ]]; done
 [[ ! -L "$node_modules" ]]
 ! getent passwd dnscomplex-purevpn >/dev/null
 systemctl is-active --quiet dnscomplex-web
-curl -fsS --max-time 5 "$web_origin/login" -o /dev/null
+python3 - "$lan_ip" "$web_port" <<'PY_CONFIG'
+from pathlib import Path
+import sys
+
+sys.path.insert(0, '/usr/local/lib/dnscomplex-config')
+from secret_store import read_config
+
+config = read_config(Path('/etc/dnscomplex/config.env'))
+if (config.get('DNSCOMPLEX_WEB_TLS_MODE'), config.get('DNSCOMPLEX_WEB_LISTEN'),
+        config.get('DNSCOMPLEX_WEB_PORT'), config.get('DNSCOMPLEX_WEB_HTTPS_PORT')) != (
+        'external', sys.argv[1], sys.argv[2], '8443'):
+    raise SystemExit('Configure dnscomplex external HTTPS with the selected LAN address and ports first')
+PY_CONFIG
+curl --noproxy '*' -fsS --max-time 5 -H "Host: $lan_ip:8443" -H 'X-Forwarded-Proto: https' \
+  "http://$web_upstream/login" -o /dev/null
 backup=$(mktemp -d /var/backups/dnscomplex-purevpn.XXXXXX)
 web_changed=0
 rollback() {
@@ -89,7 +104,7 @@ hashed = bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()
 ip, cidr, web_port = sys.argv[2:5]
 (folder / 'portal.env').write_text(
     f"PUREVPN_PORTAL_HASH='{hashed}'\nPUREVPN_BIND_IPV4={ip}\nPUREVPN_LAN_CIDR={cidr}\n"
-    f"PUREVPN_HTTPS_ORIGIN=https://{ip}:8443\nPUREVPN_WEB_UPSTREAM={ip}:{web_port}\n"
+    f"PUREVPN_HTTPS_ORIGIN=https://{ip}:8443\nPUREVPN_WEB_UPSTREAM=127.0.0.1:{web_port}\n"
 )
 (folder / 'origin.env').write_text(f'PUREVPN_HTTPS_ORIGIN=https://{ip}:8443\n')
 PY
@@ -130,6 +145,7 @@ def check(path, code, headers=None, method=None):
     if actual != code:
         raise RuntimeError(f'{path}: expected HTTP {code}, got {actual}')
     print(path, actual)
+check('/login', 200)
 check('/purevpn/', 401)
 check('/purevpn/', 200, {'Authorization': auth})
 check('/purevpn/status', 200, {'Authorization': auth})
