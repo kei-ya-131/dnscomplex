@@ -2,7 +2,7 @@
 set -euo pipefail
 IFS=$'\n\t'
 
-DNSCOMPLEX_VERSION="0.4.2"
+DNSCOMPLEX_VERSION="0.4.3"
 DNSCOMPLEX_ROOT="${DNSCOMPLEX_ROOT:-}"
 CONFIG_PATH=""
 DRY_RUN=0
@@ -123,6 +123,7 @@ Optional variables:
   AI_GEOSITE_SOURCES AI_SUPPORT_DOMAINS SING_GEOSITE_RULESET_BASE_URL
   AI_NFTSET_REFRESH_DOMAINS CN_NFTSET_REFRESH_DOMAINS
   CN_VIDEO_SOURCES AI_SAMPLE_DOMAINS CN_SAMPLE_DOMAINS
+  SMARTDNS_ADDRESSES
   CN_STATIC_A_OVERRIDES CN_OVERRIDE_PROBE_DOMAINS CN_OVERRIDE_PROBE_RESOLVERS
 EOF
 }
@@ -537,6 +538,7 @@ load_config() {
   : "${AI_SAMPLE_DOMAINS:=$AI_SAMPLE_DOMAINS_DEFAULT}"
   : "${CN_SAMPLE_DOMAINS:=$CN_SAMPLE_DOMAINS_DEFAULT}"
   : "${CN_NFTSET_REFRESH_DOMAINS:=$CN_NFTSET_REFRESH_DOMAINS_DEFAULT}"
+  : "${SMARTDNS_ADDRESSES:=}"
   : "${CN_STATIC_A_OVERRIDES:=$CN_STATIC_A_OVERRIDES_DEFAULT}"
   : "${CN_OVERRIDE_PROBE_DOMAINS:=$CN_OVERRIDE_PROBE_DOMAINS_DEFAULT}"
   : "${CN_OVERRIDE_PROBE_RESOLVERS:=$CN_OVERRIDE_PROBE_RESOLVERS_DEFAULT}"
@@ -676,6 +678,7 @@ require_var() {
 }
 
 validate_config() {
+  smartdns_address_lines >/dev/null || die "invalid SmartDNS address rules"
   local required=(WAN_IFACE AI_IPSEC_SERVER CN_IPSEC_SERVER AI_IPSEC_USERNAME AI_IPSEC_PASSWORD CN_IPSEC_USERNAME CN_IPSEC_PASSWORD)
   case "$DEPLOY_MODE" in
     vlan-gateway)
@@ -1250,6 +1253,38 @@ smartdns_upstream_lines() {
   done
 }
 
+smartdns_address_lines() {
+  python3 - "${SMARTDNS_ADDRESSES:-}" "${CN_STATIC_A_OVERRIDES:-}" "${CN_OVERRIDE_PROBE_DOMAINS:-}" <<'ADDRESS_RULES'
+import ipaddress, re, sys
+raw, static, probes = sys.argv[1:]
+reserved = {item.partition("=")[0].lower().rstrip(".") for item in (static+" "+probes).split()}
+rules = raw.split()
+if len(rules) > 256 or any(c.isspace() and c != " " for c in raw):
+    raise SystemExit("SmartDNS 最多 256 條規則，請用空格分隔")
+seen = set()
+lines = []
+for index, rule in enumerate(rules, 1):
+    name, _, address = rule.partition("=")
+    name = name.lower()
+    labels = name.split(".")
+    if (len(name) > 253 or len(labels) < 2 or labels[-1].isdigit() or labels[-1] == "local"
+            or not all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) for label in labels)):
+        raise SystemExit(f"SmartDNS 第 {index} 條網域無效，.local 請用本機名稱設定")
+    if name in seen or name in reserved:
+        raise SystemExit(f"SmartDNS 第 {index} 條網域重複或與 CN 特例衝突")
+    seen.add(name)
+    try:
+        if "%" in address:
+            raise ValueError
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        raise SystemExit(f"SmartDNS 第 {index} 條 IP 無效") from None
+    lines.append(f"address /-.{name}/{ip}")
+if lines:
+    print("# BEGIN dnscomplex addresses", *lines, "# END dnscomplex addresses", sep="\n")
+ADDRESS_RULES
+}
+
 smartdns_upstream_cache_path() {
   local digest
   digest=$(smartdns_upstream_lines default ai cn |
@@ -1311,6 +1346,7 @@ CN_VIDEO_SOURCES='$CN_VIDEO_SOURCES'
 AI_SAMPLE_DOMAINS='$AI_SAMPLE_DOMAINS'
 CN_SAMPLE_DOMAINS='$CN_SAMPLE_DOMAINS'
 CN_NFTSET_REFRESH_DOMAINS='$CN_NFTSET_REFRESH_DOMAINS'
+SMARTDNS_ADDRESSES='$SMARTDNS_ADDRESSES'
 CN_STATIC_A_OVERRIDES='$CN_STATIC_A_OVERRIDES'
 CN_OVERRIDE_PROBE_DOMAINS='$CN_OVERRIDE_PROBE_DOMAINS'
 CN_OVERRIDE_PROBE_RESOLVERS='$CN_OVERRIDE_PROBE_RESOLVERS'
@@ -2227,6 +2263,7 @@ EOF
     while IFS= read -r upstream; do
       smartdns_static_address_line "$upstream"
     done < <(split_words "$CN_STATIC_A_OVERRIDES")
+    smartdns_address_lines || return $?
     smartdns_upstream_lines default ai cn
   } | write_file /etc/smartdns/smartdns.conf
 }
@@ -9600,6 +9637,7 @@ load_config() {
   : "${AI_SAMPLE_DOMAINS:=openai.com anthropic.com claude.ai meta.ai}"
   : "${CN_SAMPLE_DOMAINS:=bilibili.com iqiyi.com youku.com douyin.com kuaishou.com acfun.cn mgtv.com v.qq.com tv.cctv.com}"
   : "${CN_NFTSET_REFRESH_DOMAINS:=$CN_SAMPLE_DOMAINS}"
+  : "${SMARTDNS_ADDRESSES:=}"
   : "${CN_STATIC_A_OVERRIDES:=}"
   : "${CN_OVERRIDE_PROBE_DOMAINS:=youku.com=youku.com,www.youku.com}"
   : "${CN_OVERRIDE_PROBE_RESOLVERS:=223.5.5.5 119.29.29.29 1.1.1.1 8.8.8.8}"
@@ -9666,6 +9704,7 @@ CN_VIDEO_SOURCES
 AI_SAMPLE_DOMAINS
 CN_SAMPLE_DOMAINS
 CN_NFTSET_REFRESH_DOMAINS
+SMARTDNS_ADDRESSES
 CN_STATIC_A_OVERRIDES
 CN_OVERRIDE_PROBE_DOMAINS
 CN_OVERRIDE_PROBE_RESOLVERS
@@ -10444,6 +10483,7 @@ write_config_values() {
     write_env_var AI_SAMPLE_DOMAINS "$AI_SAMPLE_DOMAINS" || return $?
     write_env_var CN_SAMPLE_DOMAINS "$CN_SAMPLE_DOMAINS" || return $?
     write_env_var CN_NFTSET_REFRESH_DOMAINS "$CN_NFTSET_REFRESH_DOMAINS" || return $?
+    write_env_var SMARTDNS_ADDRESSES "$SMARTDNS_ADDRESSES" || return $?
     write_env_var CN_STATIC_A_OVERRIDES "$CN_STATIC_A_OVERRIDES" || return $?
     write_env_var CN_OVERRIDE_PROBE_DOMAINS "$CN_OVERRIDE_PROBE_DOMAINS" || return $?
     write_env_var CN_OVERRIDE_PROBE_RESOLVERS "$CN_OVERRIDE_PROBE_RESOLVERS" || return $?
@@ -11748,6 +11788,10 @@ refresh_cn_overrides_cmd() {
   [[ ${#domains[@]} -gt 0 ]] || die "no CN override domains configured"
 
   for domain in "${domains[@]}"; do
+    if [[ -n "${SMARTDNS_ADDRESSES:-}" ]] &&
+       tr ' ' '\n' <<<"$SMARTDNS_ADDRESSES" | cut -d= -f1 | grep -Fix -- "${domain%.}" >/dev/null; then
+      die "domain is managed by SmartDNS custom addresses"
+    fi
     selected=""
     current=$(cn_override_current_ip "$domain" || true)
     while IFS= read -r ip; do
@@ -17628,6 +17672,11 @@ json_escape() {
 }
 
 validate_loaded_config() {
+  if [[ -n "${SMARTDNS_ADDRESSES:-}" ]]; then
+    # shellcheck source=/dev/null
+    ( source "$(fs_path /usr/local/lib/dnscomplex-config/smartdns-upstreams.sh)" &&
+      smartdns_address_lines >/dev/null ) || return 1
+  fi
   local errors=0 ports port_seen="" port name cidr expected_socks_listen
   validate_egress_profile_values || { printf 'error: invalid egress profile marks or routing tables\n'; errors=$((errors + 1)); }
   case "${DEPLOY_MODE:-}" in vlan-gateway|routeros-policy) ;; *) printf 'error: DEPLOY_MODE must be vlan-gateway or routeros-policy\n'; errors=$((errors + 1)) ;; esac
@@ -17743,16 +17792,19 @@ apply_smartdns_upstreams_candidate_cmd() (
   local managed_cache=0
   local -a groups=()
   load_config || return $?
+  local old_addresses=$SMARTDNS_ADDRESSES addresses_changed=0
+  unset SMARTDNS_ADDRESSES CN_STATIC_A_OVERRIDES CN_OVERRIDE_PROBE_DOMAINS
   local old_default=$DEFAULT_DNS_UPSTREAMS old_ai=$AI_DNS_UPSTREAMS old_cn=$CN_DNS_UPSTREAMS
   unset DEFAULT_DNS_UPSTREAMS AI_DNS_UPSTREAMS CN_DNS_UPSTREAMS
   CONFIG=$candidate
   load_config || return $?
+  [[ "$old_addresses" == "$SMARTDNS_ADDRESSES" ]] || addresses_changed=1
   [[ "$DEFAULT_DNS_UPSTREAMS" == "$old_default" ]] || groups+=(default)
   [[ "$AI_DNS_UPSTREAMS" == "$old_ai" ]] || groups+=(ai)
   [[ "$CN_DNS_UPSTREAMS" == "$old_cn" ]] || groups+=(cn)
   target=$(fs_path /etc/smartdns/smartdns.conf) || return $?
   if [[ ! -f "$target" || -L "$target" ]]; then
-    (("${#groups[@]}" == 0)) && return 0
+    (("${#groups[@]}" == 0 && !addresses_changed)) && return 0
     return 1
   fi
   current_cache=$(awk '$1 == "cache-file" { print $2 }' "$target") || return $?
@@ -17760,21 +17812,25 @@ apply_smartdns_upstreams_candidate_cmd() (
         "$current_cache" =~ ^/var/lib/smartdns/dnscomplex\.cache-[a-f0-9]{64}$ ]]; then
     managed_cache=1
   fi
-  (("${#groups[@]}" > 0 || managed_cache)) || return 0
+  (("${#groups[@]}" > 0 || managed_cache || addresses_changed)) || return 0
   renderer=$(fs_path /usr/local/lib/dnscomplex-config/smartdns-upstreams.sh) || return $?
   # shellcheck source=/dev/null
   source "$renderer" || return $?
   if ((managed_cache)); then next_cache=$(smartdns_upstream_cache_path) || return $?; fi
   if (("${#groups[@]}" > 0)); then
     changed=$(printf ' %s ' "${groups[@]}")
-  elif [[ "$next_cache" == "$current_cache" ]]; then
+  elif (( !addresses_changed )) && [[ "$next_cache" == "$current_cache" ]]; then
     return 0
   fi
 
   stage=$(mktemp -d) || return $?
   # shellcheck disable=SC2064 # Capture private path before locals unwind.
   trap "rm -rf -- $(printf '%q' "$stage")" EXIT
-  awk -v changed="$changed" -v before="$current_cache" -v after="$next_cache" '
+  awk -v replace_addresses="$addresses_changed" -v changed="$changed" -v before="$current_cache" -v after="$next_cache" '
+    replace_addresses && $0 == "# BEGIN dnscomplex addresses" { if (started++) exit 1; inside=1; next }
+    replace_addresses && $0 == "# END dnscomplex addresses" { if (!inside) exit 1; inside=0; next }
+    inside { if ($1 != "address" || $2 !~ /^\/-\./) exit 1; next }
+    END { if (inside) exit 1 }
     after != "" && $1 == "cache-file" && $2 == before {
       print "cache-file " after
       next
@@ -17789,6 +17845,9 @@ apply_smartdns_upstreams_candidate_cmd() (
   ' "$target" >"$stage/smartdns.conf" || return $?
   if (("${#groups[@]}" > 0)); then
     smartdns_upstream_lines "${groups[@]}" >>"$stage/smartdns.conf" || return $?
+  fi
+  if ((addresses_changed)); then
+    smartdns_address_lines >>"$stage/smartdns.conf" || return $?
   fi
   validate_smartdns_config_cmd "$stage/smartdns.conf" || return $?
   atomic_publish_file_cmd "$stage/smartdns.conf" "$target" 0644
@@ -17831,6 +17890,12 @@ apply_config_candidate_cmd() {
     return "$rc"
   }
   staged=""
+  if [[ "${2:-}" == addresses ]]; then
+    systemctl restart smartdns || return $?
+    systemctl is-active --quiet smartdns || return $?
+    log "SmartDNS 自訂解析已套用"
+    return 0
+  fi
   "$0" fix --strict
   rc=$?
   [[ "$rc" == "0" ]] || return "$rc"
@@ -17865,8 +17930,14 @@ apply_config_json_cmd() {
     helper=$(fs_path /usr/local/lib/dnscomplex-config/candidate.py)
     # Preflight the existing file as data before merging; never repair or
     # overwrite an incompatible source. Both inputs are captured once safely.
-    python3 "$helper" --input "$CONFIG" --updates "$1" --output "$work/config.env" || exit 1
-    apply_config_file_cmd "$work/config.env"
+    local scope
+    scope=$(python3 "$helper" --input "$CONFIG" --updates "$1" --output "$work/config.env" --report-scope) || exit 1
+    if [[ "$scope" == addresses ]]; then
+      validate_normalized_config_cmd "$work/config.env" || exit 1
+      state_transaction_cmd "config apply" apply_config_candidate_cmd "$work/config.env" addresses
+    else
+      apply_config_file_cmd "$work/config.env"
+    fi
   )
 }
 
@@ -22692,6 +22763,7 @@ SCHEMA_KEYS = (
     'AI_SAMPLE_DOMAINS',
     'CN_SAMPLE_DOMAINS',
     'CN_NFTSET_REFRESH_DOMAINS',
+    'SMARTDNS_ADDRESSES',
     'CN_STATIC_A_OVERRIDES',
     'CN_OVERRIDE_PROBE_DOMAINS',
     'CN_OVERRIDE_PROBE_RESOLVERS',
@@ -22936,6 +23008,8 @@ def merge_updates(current, update_path):
     for key, value in updates.items():
         if key not in ALLOWED_KEYS:
             raise CandidateError('unsupported config JSON key')
+        if key == 'SMARTDNS_ADDRESSES' and not isinstance(value, str):
+            raise CandidateError('SMARTDNS_ADDRESSES must be a string')
         if isinstance(value, (dict, list)):
             raise CandidateError(f'config value must be scalar: {key}')
         if key in SECRET_KEYS and value == '********':
@@ -22948,7 +23022,7 @@ def merge_updates(current, update_path):
         except UnicodeError:
             raise CandidateError(f'invalid Unicode: {key}') from None
         current[key] = value
-    return current
+    return current, set(updates)
 
 
 def main():
@@ -22956,11 +23030,14 @@ def main():
     parser.add_argument('--input', required=True)
     parser.add_argument('--output', required=True)
     parser.add_argument('--updates')
+    parser.add_argument('--report-scope', action='store_true')
     args = parser.parse_args()
     try:
         values = parse_env_file(args.input, ALLOWED_KEYS)
         if args.updates:
-            values = merge_updates(values, args.updates)
+            values, keys = merge_updates(values, args.updates)
+            if args.report_scope and keys == {'SMARTDNS_ADDRESSES'}:
+                print('addresses')
         write_normalized(args.output, values)
     except (CandidateError, OSError):
         exc = sys.exc_info()[1]
@@ -26151,6 +26228,7 @@ CONFIG_KEYS = [
     "AI_SAMPLE_DOMAINS",
     "CN_SAMPLE_DOMAINS",
     "CN_NFTSET_REFRESH_DOMAINS",
+    "SMARTDNS_ADDRESSES",
     "CN_STATIC_A_OVERRIDES",
     "CN_OVERRIDE_PROBE_DOMAINS",
     "CN_OVERRIDE_PROBE_RESOLVERS",
@@ -26539,6 +26617,15 @@ HTML = r"""<!doctype html>
           </div>
         </div>
       </section>
+      <section>
+        <div class="section-head"><h2>SmartDNS 自訂解析</h2></div>
+        <p class="muted" id="addressHelp">每行一個完整網域及一個 IPv4 或 IPv6，最多 256 行。只匹配該網域，不包括子網域。刪除對應行即可移除規則。IPv6 仍受分流政策限制。</p>
+        <div class="field"><label for="addressRules">網域 = IP 位址</label>
+          <textarea id="addressRules" rows="5" spellcheck="false" autocapitalize="off" aria-describedby="addressHelp" placeholder="nas.example.com = 192.168.8.10&#10;home.example.com = 2001:db8::10" disabled></textarea>
+        </div>
+        <div class="row"><button class="primary" onclick="saveAddresses()">套用自訂解析</button><button onclick="resetAddresses()">重新讀取</button><span class="muted">套用時會短暫重啟 SmartDNS。</span></div>
+        <pre id="addressOutput" role="status" aria-live="polite"></pre>
+      </section>
       <section class="config-advanced">
         <details>
           <summary>進階原始 config.env</summary>
@@ -26634,7 +26721,7 @@ HTML = r"""<!doctype html>
     </div>
   </main>
 <script>
-const configKeys = CONFIG_KEYS_PLACEHOLDER;
+const configKeys = CONFIG_KEYS_PLACEHOLDER.filter(key => key !== 'SMARTDNS_ADDRESSES');
 let currentTab = 'overview';
 function openTab(tab, updateUrl=true, load=true) {
   const view = document.getElementById(tab);
@@ -27078,9 +27165,77 @@ async function loadConnections() {
     meta.textContent = '無法讀取連線資料：' + (error?.message || String(error));
   }
 }
+let addressRevision = null;
+function showAddresses(data) {
+  const field = document.getElementById('addressRules');
+  if (!field || dirtyFields.has(field.id)) return;
+  field.value = (data.SMARTDNS_ADDRESSES || '').split(/\s+/).filter(Boolean).join('\n');
+  addressRevision = configEtag;
+  field.disabled = !addressRevision;
+}
+async function resetAddresses() {
+  if (dirtyFields.has('addressRules') && !confirm('捨棄未套用的自訂解析？')) return;
+  const revision = fieldRevisions.get('addressRules');
+  try {
+    const data = await api('/api/config');
+    if (revision !== fieldRevisions.get('addressRules')) return;
+    dirtyFields.delete('addressRules');
+    configBaseline = {...data};
+    renderConfigGroups(data);
+    showAddresses(data);
+    writeOutput('addressOutput', '已重新讀取。');
+  } catch (err) { writeOutput('addressOutput', err.message); }
+}
+async function saveAddresses() {
+  const out = message => writeOutput('addressOutput', message);
+  if (!addressRevision) return out('請先重新讀取設定。');
+  const entries = new Map();
+  const reserved = new Set([configBaseline.CN_STATIC_A_OVERRIDES, configBaseline.CN_OVERRIDE_PROBE_DOMAINS]
+    .join(' ').split(/\s+/).map(item => item.split('=')[0].toLowerCase()));
+  for (const [i, line] of document.getElementById('addressRules').value.split('\n').entries()) {
+    if (!line.trim()) continue;
+    const match = line.trim().match(/^([^\s=]+)\s*=\s*([^\s=]+)$/);
+    if (!match) return out('第 ' + (i+1) + ' 行請用「網域 = IP」格式。');
+    const name = match[1].toLowerCase(), ip = match[2];
+    const error = message => out('第 ' + (i+1) + ' 行' + message);
+    if (name.length > 253 || !name.includes('.') || /\.\d+$/.test(name) ||
+        !name.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) return error('網域無效。');
+    if (name.endsWith('.local')) return error('請改用本機 .local 名稱設定。');
+    if (reserved.has(name)) return error('與 CN 自動更新的網域衝突。');
+    if (entries.has(name)) return error('網域重複。');
+    const v4 = ip.split('.');
+    if (ip.includes(':')) {
+      try {
+        if (!/^[a-fA-F0-9:.]+$/.test(ip)) throw new Error();
+        new URL('http://[' + ip + ']/');
+      } catch { return error('IPv6 位址無效。'); }
+    } else if (v4.length !== 4 || !v4.every(n => /^(0|[1-9]\d{0,2})$/.test(n) && Number(n) <= 255)) {
+      return error('IPv4 位址無效。');
+    }
+    entries.set(name, ip);
+  }
+  if (entries.size > 256) return out('最多 256 條自訂解析。');
+  const value = Array.from(entries, ([name, ip]) => name + '=' + ip).join(' ');
+  if (value === (configBaseline.SMARTDNS_ADDRESSES || '')) return out('沒有變更。');
+  if (!value && !confirm('移除全部 SmartDNS 自訂解析？')) return;
+  const result = await runWithOutput('addressOutput', async () => {
+    try {
+      return await api('/api/config', {method:'POST', headers:{'If-Match':addressRevision},
+        body:JSON.stringify({SMARTDNS_ADDRESSES:value})});
+    } catch (err) {
+      if (err.status === 412) throw new Error('設定已更新。請先保留草稿，再重新讀取及核對。');
+      throw err;
+    }
+  }, false, ['addressRules']);
+  if (result?.ok === true) {
+    out('已套用 ' + entries.size + ' 條自訂解析。');
+    try { await loadConfig(); } catch { out('已套用，未能讀回設定。請重新讀取。'); }
+  }
+}
 async function loadConfig() {
   const data = await api('/api/config');
   configBaseline = {...data};
+  showAddresses(data);
   renderConfigGroups(data);
   const fields = {socksListen:'SINGBOX_SOCKS_LISTEN', socksPort:'SINGBOX_SOCKS_PORT',
     updateTime:'DNSCOMPLEX_UPDATE_TIME', mssCurrent:'IPSEC_TCP_MSS',
@@ -31025,7 +31180,7 @@ render_all() {
   render_local_hosts
   render_smartdns
   render_adguard_auth
-  declare -f smartdns_upstream_line smartdns_upstream_lines smartdns_upstream_cache_path |
+  declare -f smartdns_address_lines smartdns_upstream_line smartdns_upstream_lines smartdns_upstream_cache_path |
     write_file /usr/local/lib/dnscomplex-config/smartdns-upstreams.sh
   render_adguard
   render_adguard_service

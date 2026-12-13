@@ -80,6 +80,7 @@ EOF
 cat >"$tmpdir/config.env" <<'EOF'
 DNSCOMPLEX_NONINTERACTIVE=1
 DNSCOMPLEX_VERSION=0.3.1
+SMARTDNS_ADDRESSES='nas.example=192.0.2.18 nas6.example=2001:db8::18'
 WAN_IFACE=eth0
 TRANSIT_VLAN_ID=10
 LAN_VLAN_ID=20
@@ -345,6 +346,9 @@ assert_contains "$tmpdir/root/usr/local/etc/xray/config.json" '"outboundTag": "x
 assert_contains "$tmpdir/root/usr/local/etc/xray/config.json" '"outboundTag": "xray-cn-out"'
 assert_contains "$tmpdir/root/usr/local/etc/xray/config.json" '"protocol": "freedom"'
 
+assert_contains "$tmpdir/root/etc/smartdns/smartdns.conf" 'address /-.nas.example/192.0.2.18'
+assert_contains "$tmpdir/root/etc/smartdns/smartdns.conf" 'address /-.nas6.example/2001:db8::18'
+assert_contains "$tmpdir/root/etc/dnscomplex/config.env" "SMARTDNS_ADDRESSES='nas.example=192.0.2.18 nas6.example=2001:db8::18'"
 assert_contains "$tmpdir/root/etc/smartdns/smartdns.conf" 'server-name default'
 assert_contains "$tmpdir/root/etc/smartdns/smartdns.conf" 'bind 127.0.0.1:6053 -group default'
 assert_contains "$tmpdir/root/etc/smartdns/smartdns.conf" 'bind 127.0.0.1:6054 -group ai'

@@ -126,6 +126,7 @@ async function main() {
     });
     page.on('pageerror', error => pageErrors.push(error.message));
 
+    let addresses = '';
     await page.route('**/*', async route => {
       const request = route.request();
       const url = new URL(request.url());
@@ -155,7 +156,15 @@ async function main() {
       if (url.pathname === '/api/connections') {
         return route.fulfill(jsonResponse({connections: [], sampled_at: 1796300000, source: 'fixture', truncated: false}));
       }
-      if (url.pathname === '/api/config') return route.fulfill(jsonResponse({AI_EGRESS_MODE: 'ipsec', CN_EGRESS_MODE: 'ipsec'}));
+      if (url.pathname === '/api/config') {
+        if (request.method() === 'POST') {
+          if (request.headers()['if-match'] !== '"rev"') return route.fulfill(jsonResponse({}, 412));
+          addresses = payload.SMARTDNS_ADDRESSES;
+          return route.fulfill(jsonResponse({operation_id:'a'.repeat(32)}, 202));
+        }
+        return route.fulfill({...jsonResponse({AI_EGRESS_MODE:'ipsec', CN_EGRESS_MODE:'ipsec',
+          SMARTDNS_ADDRESSES:addresses, CN_STATIC_A_OVERRIDES:'youku.com=192.0.2.2'}), headers:{ETag:'"rev"'}});
+      }
       if (url.pathname === '/api/purevpn/catalog') return route.fulfill(jsonResponse({
         services: [{id:'openai', label:'OpenAI'}, {id:'claude', label:'Claude'}],
         candidates: [{profile:'ai', region:'US', hostname:'ai.example'},
@@ -304,6 +313,29 @@ async function main() {
       assert.equal(await page.locator('#overview').isVisible(), true);
       await page.goto(`${ORIGIN}/#connections`);
       assert.equal(await page.locator('#connections').isVisible(), true);
+    });
+
+    await check('SmartDNS validates, saves only addresses and confirms removal', async () => {
+      await page.locator('nav button[data-tab="config"]').click();
+      const field = page.locator('#addressRules');
+      const button = page.getByRole('button', {name:'套用自訂解析'});
+      const posts = () => requests.filter(r => r.method === 'POST' && r.path === '/api/config');
+      for (const bad of ['a.example=127.0.0.999', 'x.example=::1\nX.example=::2', 'youku.com=::1']) {
+        await field.fill(bad);
+        await button.click();
+        assert.match(await page.locator('#addressOutput').innerText(), /無效|重複|衝突/);
+        assert.equal(posts().length, 0);
+      }
+      await field.fill('Nas.example = 192.0.2.9\nv6.example=2001:db8::1');
+      await button.click();
+      await page.getByText('已套用 2 條自訂解析。').waitFor({timeout:5000});
+      assert.deepEqual(posts().at(-1).payload, {SMARTDNS_ADDRESSES:'nas.example=192.0.2.9 v6.example=2001:db8::1'});
+      await page.waitForFunction(() => document.querySelector('#addressRules').value.startsWith('nas.example='));
+      await field.fill('');
+      page.once('dialog', dialog => dialog.accept());
+      await button.click();
+      await page.getByText('已套用 0 條自訂解析。').waitFor({timeout:5000});
+      assert.equal(addresses, '');
     });
 
     await check('Multi-line rules preview retains both inputs then applies preview values', async () => {

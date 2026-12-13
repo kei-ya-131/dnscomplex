@@ -21,7 +21,7 @@
   - `vlan-gateway`: transit/LAN VLAN mode
 - Included example config: `examples/routeros-policy.config.env`
 
-Current version: **v0.4.2**. See the [release and upgrade notes](docs/releases/v0.4.2.md).
+Current version: **v0.4.3**. See the [release and upgrade notes](docs/releases/v0.4.3.md).
 
 ## Repository Layout
 
@@ -81,6 +81,7 @@ dnscomplex support-bundle --include-logs standard
 Default service endpoints:
 
 - Web UI: `https://<management-ip>:8443`
+- Under **常用設定 → SmartDNS 自訂解析**, enter one exact name per line, for example `nas.example.com = 192.168.8.10` or `home.example.com = 2001:db8::10`. Remove a line to delete its rule and click **套用自訂解析**. This restarts SmartDNS briefly. Up to 256 unique names are supported, with one IP per name. Subdomains stay independent, IPv6 policy still applies, and `.local` and CN auto-refresh names are reserved. The installer stores these mappings as space-separated `SMARTDNS_ADDRESSES='nas.example.com=192.168.8.10 home.example.com=2001:db8::10'`.
 - AdGuard Home: open the **AdGuard** tab in the Web UI and sign in with an AdGuard account. The embedded interface shares the management page's browser origin and uses a separate login session. Direct access to `127.0.0.1:3000` is also available through the existing SOCKS/VPN management path. On a new installation or a legacy installation with no users, username `admin` starts with the current `DNSCOMPLEX_WEB_PASSWORD` (8–72 UTF-8 bytes, as required for initialization). Existing AdGuard accounts and password hashes are preserved on reinstall and runtime updates; their independent passwords do not constrain the web password. Later dnscomplex password changes do not reset AdGuard.
 - Metrics and RouterOS health probe: `http://<vm-ip>:9108/metrics`
 - Health probe JSON: `http://<vm-ip>:9108/healthz`

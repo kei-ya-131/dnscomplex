@@ -5,6 +5,9 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import shutil
+import socket
+import time
 import tempfile
 import unittest
 
@@ -31,6 +34,84 @@ class CandidateSafety(unittest.TestCase):
         return subprocess.run(['bash', '-c', 'source "$1"; shift; ' + script,
                                '_', str(self.manager), *map(str, args)],
                               env=self.env, text=True, capture_output=True)
+
+    def check_address_wire(self, rendered, expected):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.bind(('127.0.0.1', 0))
+            port = sock.getsockname()[1]
+        config = self.root / 'isolated.conf'
+        config.write_text(f'bind 127.0.0.1:{port} -group default\ncache-size 0\ncache-persist no\n'
+                          f'log-file {self.root}/private.log\nspeed-check-mode none\n'
+                          'address /example/192.0.2.77\n' + rendered)
+        with subprocess.Popen(['smartdns', '-f', '-c', str(config), '-p', '-'],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT) as proc:
+            try:
+                def query(host, kind='A'):
+                    return subprocess.run(['dig', '+tries=1', '+time=1', '+short', '@127.0.0.1',
+                                           '-p', str(port), host, kind], capture_output=True,
+                                          text=True, timeout=3).stdout.strip()
+                for _ in range(30):
+                    self.assertIsNone(proc.poll(), 'private SmartDNS exited')
+                    if query('control.example') == '192.0.2.77':
+                        break
+                    time.sleep(.05)
+                else:
+                    self.fail('private SmartDNS did not answer control query')
+                self.assertEqual(query('a.example'), expected.get('a.example', '192.0.2.77'))
+                self.assertEqual(query('sub.a.example'), '192.0.2.77')
+                if 'b.example' in expected:
+                    self.assertEqual(query('b.example', 'AAAA'), expected['b.example'])
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+
+    def test_smartdns_address_only_apply_and_remove(self):
+        renderer = self.helper.with_name('smartdns-upstreams.sh')
+        renderer.write_text(SOURCE[SOURCE.index('smartdns_upstream_line() {'):SOURCE.index('smartdns_static_address_line() {')])
+        target = self.root / 'etc/smartdns/smartdns.conf'
+        target.parent.mkdir(parents=True)
+        original = 'address /local/#6\naddress /-.youku.com/192.0.2.9\nserver 127.0.0.1:5353\n'
+        target.write_text(original)
+        config = self.root / 'config.env'
+        config.write_text("CN_STATIC_A_OVERRIDES='youku.com=192.0.2.9'\n")
+        updates = self.root / 'updates'
+        def apply(value):
+            updates.write_text(json.dumps({'SMARTDNS_ADDRESSES':value}))
+            return self.shell("""
+CONFIG=$1
+need_root() { :; }
+acquire_maintenance_lock() { :; }
+state_transaction_cmd() { shift; "$@"; }
+validate_smartdns_config_cmd() { test -s "$1"; }
+systemctl() { local IFS=" "; echo "$*"; }
+apply_config_json_cmd "$2"
+""", config, updates)
+        for invalid in ['x.example=999.0.0.1', 'x.example=::1%eth0', 'x.local=::1',
+                        'x.example=::1 X.example=127.0.0.1', 'YOUKU.com=::1',
+                        'x.example=::1\nserver 1.1.1.1', '*.example=::1',
+                        ' '.join(f'n{i}.example=::1' for i in range(257))]:
+            with self.subTest(invalid=invalid[:40]):
+                result = apply(invalid)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn('restart', result.stdout)
+                self.assertEqual(target.read_text(), original)
+        for value in ['a.example=192.0.2.10 b.example=2001:db8::1', 'a.example=192.0.2.11', '']:
+            result = apply(value)
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            self.assertEqual(result.stdout.count('restart smartdns'), 1, result.stdout + result.stderr)
+            self.assertEqual(self.parser().parse_env_file(config, self.parser().ALLOWED_KEYS)['SMARTDNS_ADDRESSES'], value)
+            rendered = target.read_text()
+            if shutil.which('smartdns') and shutil.which('dig'):
+                self.check_address_wire(rendered, dict(pair.split('=') for pair in value.split()))
+            self.assertTrue(rendered.startswith(original))
+            self.assertEqual(rendered.count('address /-.'), 1 + len(value.split()))
+            for pair in value.split():
+                self.assertIn('address /-.' + pair.replace('=', '/'), rendered)
+        self.assertEqual(target.read_text(), original)
 
     def test_validate_does_not_execute_candidate(self):
         marker = self.root / 'executed'

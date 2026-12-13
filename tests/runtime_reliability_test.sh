@@ -3620,7 +3620,8 @@ assert_not_contains "$tmpdir/final-lock-release.log" 'coalescing invocation'
 assert_contains "$calls" 'dig '
 
 check_component_binary_snapshots() (
-  local work="$tmpdir/component-binaries"
+  local work
+  work=$(cd "$tmpdir" && pwd -P)/component-binaries || exit 1
   local snapshot="$work/snapshot" fake_root="$work/root"
   mkdir -p "$work/bin" "$work/next" "$fake_root/opt/AdGuardHome"
   printf 'original sing-box\n' >"$work/bin/sing-box"
