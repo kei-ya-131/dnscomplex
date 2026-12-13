@@ -229,6 +229,13 @@ class MetricsBoundary(unittest.TestCase):
         os.utime(self.m.READY_SNAPSHOT, (old, old))
         self.assertEqual(self.get('/readyz')[0], 503, 'old evidence must expire')
 
+    def test_rekey_snapshot_and_metrics(self):
+        self.checks.append({'name':'ai-ipsec-dataplane-probe','status':'revalidating'})
+        self.sample()
+        self.start()
+        self.assertEqual(self.get('/healthz')[0], 200)
+        self.assertIn(b'dnscomplex_profile_health_status{profile="ai"} 4', self.get('/metrics')[1])
+
     def test_empty_healthy_check_list_cannot_publish_a_valid_health_status(self):
         self.checks = []
         self.sample()

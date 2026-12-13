@@ -2,7 +2,7 @@
 set -euo pipefail
 IFS=$'\n\t'
 
-DNSCOMPLEX_VERSION="0.4.3"
+DNSCOMPLEX_VERSION="0.4.4"
 DNSCOMPLEX_ROOT="${DNSCOMPLEX_ROOT:-}"
 CONFIG_PATH=""
 DRY_RUN=0
@@ -4243,6 +4243,54 @@ def config_revision(path):
     return '"' + hashlib.sha256(repr(stamp).encode()).hexdigest() + '"'
 
 
+def resolved_failures(ids):
+    """Only classify known historical failures. Never change systemd or operation history."""
+    def evidence(oid):
+        try:
+            value = record(oid)
+            journal = RESTORE / ('transaction.op.' + oid)
+            try:
+                journal.lstat()
+                return None
+            except FileNotFoundError:
+                pass
+            stamp = (OPERATIONS / oid / 'manifest.json').stat().st_mtime_ns
+            return value, stamp
+        except (OSError, ValueError, TypeError, AttributeError):
+            return None
+
+    resolved, pending = set(), {}
+    for oid in ids:
+        item = evidence(oid)
+        if not item:
+            continue
+        value, stamp = item
+        if value['phase'] != 'rolled-back':
+            continue
+        if value.get('rollback_state') == 'verified':
+            resolved.add(oid)
+        elif value.get('rollback_state') == 'not-needed' and re.fullmatch('[0-9a-f]{64}', value.get('candidate_sha256') or ''):
+            pending[oid] = (value['action'], value['candidate_sha256'], stamp)
+    if pending:
+        # No rollback was necessary, but the request still failed. Require a
+        # successful later submission of the same action AND payload.
+        latest = {}
+        for index, directory in enumerate(operation_directories()):
+            if index >= 4096:
+                break
+            item = evidence(directory.name)
+            if not item:
+                continue
+            value, stamp = item
+            if value['phase'] == 'committed' and value.get('rollback_state') == 'not-needed' and not value.get('error_code'):
+                key = (value['action'], value.get('candidate_sha256'))
+                latest[key] = max(stamp, latest.get(key, 0))
+        for oid, (action, digest, stamp) in pending.items():
+            if latest.get((action, digest), 0) > stamp:
+                resolved.add(oid)
+    return [oid for oid in ids if oid in resolved]
+
+
 def list_operations(limit=50, actor=None):
     if not OPERATIONS.exists():
         return {'operations': [], 'truncated': False}
@@ -4674,6 +4722,8 @@ def main():
         if len(args) > 1 and record(args[0]).get('actor') != args[1]:
             raise FileNotFoundError('operation unavailable')
         print(json.dumps(status(args[0])))
+    elif action == 'resolved-failures':
+        for oid in resolved_failures(args): print(oid)
     elif action == 'list': print(json.dumps(list_operations(actor=args[0] if args else None)))
     elif action == 'gate':
         if args not in ([], ['--defer-queued']): raise ValueError('invalid operation gate arguments')
@@ -14282,12 +14332,17 @@ PY
     printf '[config] ok\n'
   fi
 
-  failed_units=$(systemctl --failed --plain --no-legend 2>/dev/null | awk '{print $1}' | grep -E '^(dnscomplex|sing-box|smartdns|AdGuardHome|strongswan|nftables|xray)' || true)
+  # Use the same operation-aware assessment as the dashboard.
+  failed_units=$(printf '%s' "$health_output" | python3 -c '
+import json,sys
+check = next(c for c in json.load(sys.stdin)["checks"] if c["name"] == "failed-systemd-units")
+if check["status"] != "ok": print(check["detail"])
+' 2>/dev/null) || failed_units="systemd health unavailable"
   if [[ -n "$failed_units" ]]; then
     failed=1
     printf '[systemd] failed units:\n%s\n' "$failed_units"
   else
-    printf '[systemd] no failed dnscomplex-related units\n'
+    printf '[systemd] no unresolved dnscomplex-related unit failures\n'
   fi
 
   printf '[update] last_log=%s\n' "$DNSCOMPLEX_UPDATE_LAST_LOG"
@@ -14846,8 +14901,22 @@ def valid_ipsec_vip(value):
         or first >= 224
     )
 
+def rekey_pending(state, gate_open, vip, identity, count, age):
+    # The SA clock bounds the transition independently of proof rewrites.
+    sa_age = state["sa_age"]
+    if not (state["ok"] and gate_open and vip and vip == state["ready_vip"]
+            and re.fullmatch("[0-9a-f]{64}", identity)
+            and age is not None and 0 <= age <= 180
+            and sa_age is not None and 0 <= sa_age <= 180):
+        return False
+    if identity == state["dataplane_identity"]:
+        return count == 1
+    # The prior proof must predate the new SA (whole-second timestamps).
+    return count == 2 and age + 1 >= sa_age
+
 def ipsec_sa_state(sas, profile):
     result = {
+        "sa_age": None,
         "ike_established": False,
         "child_installed": False,
         "vip_valid": False,
@@ -14864,6 +14933,7 @@ def ipsec_sa_state(sas, profile):
         result["vip_valid"] |= bool(section["vip"])
         if section["installed"] and section["vip"] and not result["ready_vip"]:
             result["ready_vip"] = section["vip"]
+            result["sa_age"] = min(section["ages"], default=None)
 
     for raw in sas.splitlines():
         if raw and not raw[0].isspace():
@@ -14874,6 +14944,7 @@ def ipsec_sa_state(sas, profile):
                     "established": bool(
                         re.search(r", ESTABLISHED(?:,|\s|$)", raw)
                     ),
+                    "ages": [],
                     "installed": False,
                     "vip": "",
                 }
@@ -14884,6 +14955,9 @@ def ipsec_sa_state(sas, profile):
             continue
         stripped = raw.lstrip()
         first = stripped.split(None, 1)[0] if stripped else ""
+        age = re.match(r"(?:established|installed) (\d+)s ago\b", stripped)
+        if age:
+            section["ages"].append(int(age[1]))
         if first == profile + ":" and re.search(
             r", INSTALLED(?:,|\s|$)", stripped
         ):
@@ -15355,16 +15429,16 @@ for profile in ["ai", "cn"]:
         probe_count = 0
         probe_age = None
         try:
-            stat = os.stat(probe_path, follow_symlinks=False)
             if not os.path.isfile(probe_path) or os.path.islink(probe_path):
                 raise OSError("not a regular proof file")
             with open(probe_path, "r", encoding="ascii") as proof_fh:
+                stat = os.fstat(proof_fh.fileno())
                 fields = proof_fh.read(256).strip().split()
             if len(fields) != 3:
                 raise ValueError("invalid proof shape")
             probe_vip, probe_identity, count_text = fields
             probe_count = int(count_text)
-            probe_age = max(0, int(time.time() - stat.st_mtime))
+            probe_age = int(time.time() - stat.st_mtime)
         except (OSError, UnicodeError, ValueError):
             probe_vip = ""
         gate_open = False
@@ -15389,9 +15463,12 @@ for profile in ["ai", "cn"]:
         proof_fresh = (
             bool(probe_vip) and probe_vip == state["ready_vip"] and
             probe_identity == state["dataplane_identity"] and
-            probe_count >= 2 and probe_age is not None and probe_age <= 180
+            probe_count == 2 and probe_age is not None and 0 <= probe_age <= 180
         )
-        if not probe_vip:
+        pending = rekey_pending(state, gate_open, probe_vip, probe_identity, probe_count, probe_age)
+        if pending:
+            proof_state = "revalidating"
+        elif not probe_vip:
             proof_state = "missing"
         elif not proof_fresh:
             proof_state = "stale"
@@ -15412,6 +15489,8 @@ for profile in ["ai", "cn"]:
             "run dnscomplex watchdog; dataplane proof must be fresh and the profile readiness gate open",
             core=not gate_open,
         )
+        if pending:
+            checks[-1].update(status="revalidating", recommended_action="換鑰後正等待連續兩次探測成功，毋須手動操作。")
     elif mode == "xray":
         ok = service_active("xray-dnscomplex.service")
         add_check(checks, f"{profile}-xray-selected-egress", ok, "critical", f"{profile} Xray selected and service up={ok}", f"dnscomplex test-xray {profile}", core=True)
@@ -15463,12 +15542,29 @@ mem_pct = memory_usage_percent()
 add_check(checks, "disk-root-usage", disk_pct < 90, "warning", f"root disk usage={disk_pct:.2f}%", "clean logs/backups or expand disk", value=disk_pct)
 add_check(checks, "memory-usage", mem_pct < 90, "warning", f"memory usage={mem_pct:.2f}%", "inspect service memory and VM sizing", value=mem_pct)
 
-failed_units = run(["systemctl", "--failed", "--plain", "--no-legend"], 5).stdout.strip().splitlines()
-dnscomplex_failed = [line.split()[0] for line in failed_units if line and line.split()[0].startswith(("dnscomplex", "sing-box", "smartdns", "AdGuardHome", "strongswan", "nftables", "xray"))]
-add_check(checks, "failed-systemd-units", not dnscomplex_failed, "warning", "failed_units=" + ",".join(dnscomplex_failed), "systemctl reset-failed; dnscomplex doctor", value=len(dnscomplex_failed))
+def failed_unit_check():
+    result = run(["systemctl", "--failed", "--plain", "--no-legend"], 5)
+    if result.returncode:
+        add_check(checks, "failed-systemd-units", False, "warning", "systemctl --failed unavailable", "檢查 systemd 狀態")
+        return
+    units = [line.split()[0] for line in result.stdout.splitlines() if line.strip()]
+    units = [unit for unit in units if unit.startswith(("dnscomplex", "sing-box", "smartdns", "AdGuardHome", "strongswan", "nftables", "xray"))]
+    ids = [match.group(1) for unit in units
+           if (match := re.fullmatch(r"dnscomplex-operation@([0-9a-f]{32})\.service", unit))]
+    if ids:
+        helper = fs_path("/usr/local/libexec/dnscomplex-operation")
+        history = run([sys.executable, helper, "resolved-failures", *ids[:256]], 2)
+        if history.returncode == 0:
+            resolved = set(history.stdout.splitlines()).intersection(ids)
+            historical = {"dnscomplex-operation@" + oid + ".service" for oid in resolved}
+            units = [unit for unit in units if unit not in historical]
+    add_check(checks, "failed-systemd-units", not units, "warning", "failed_units=" + ",".join(units),
+              "查看失敗服務日誌及操作紀錄，確認回復狀態後再處理。", value=len(units))
+
+failed_unit_check()
 
 for item in checks:
-    if item["status"] != "ok":
+    if item["status"] not in ("ok", "revalidating"):
         warned = True
         failure_reasons.append(f"{item['name']}: {item['detail']}")
         if item["recommended_action"] not in recommended_actions:
@@ -21813,7 +21909,9 @@ def valid_health(payload):
     checks = payload.get("checks")
     return isinstance(checks, list) and bool(checks) and all(
         isinstance(check, dict) and isinstance(check.get("name"), str)
-        and check.get("status") in ("ok", "warn", "fail") for check in checks
+        and (check.get("status") in ("ok", "warn", "fail") or
+             (check.get("status") == "revalidating" and check["name"] in
+              ("ai-ipsec-dataplane-probe", "cn-ipsec-dataplane-probe"))) for check in checks
     )
 
 def health_snapshot():
@@ -22145,7 +22243,7 @@ def prometheus_text(data, health):
     ready, _ = gateway_ready()
     lines += [f'dnscomplex_gateway_ready {int(ready)}',
               f'dnscomplex_maintenance_active {int(health["maintenance"] == "busy")}']
-    statuses = {'ok': 0, 'warn': 1, 'fail': 2}
+    statuses = {'ok': 0, 'warn': 1, 'fail': 2, 'revalidating': 4}
     for profile in ('ai', 'cn', 'default'):
         checks = health['profiles'].get(profile, {})
         state = checks.get('ipv4-connectivity') if profile == 'default' else checks.get('ipsec-dataplane-probe')
@@ -26326,6 +26424,7 @@ HTML = r"""<!doctype html>
     .summary-card, .task-card, .profile-card { border:1px solid var(--line); border-radius:8px; background:#fff; padding:14px; }
     .summary-card strong { display:block; font-size:22px; margin-top:4px; }
     .summary-card small, .profile-card small { color:var(--muted); }
+    .summary-card.revalidating, .badge.revalidating { color:#154c96; border-color:#9bc5fa; background:#eef6ff; }
     .summary-card.ok { border-color:#b7e0c4; background:#f4fbf6; }
     .summary-card.warn { border-color:#f2d18b; background:#fff9e8; }
     .summary-card.bad { border-color:#efb4ad; background:#fff4f3; }
@@ -26936,6 +27035,7 @@ async function runWithOutput(target, task, resume=false, submittedFields=[]) {
 }
 
 function badgeClass(state) {
+  if (state === 'revalidating') return 'revalidating';
   if (state === 'ok' || state === true || state === '正常' || state === 'active') return 'ok';
   if (state === 'bad' || state === false || state === '異常' || state === 'failed') return 'bad';
   return 'warn';
@@ -26956,7 +27056,13 @@ function renderOpsHealth(data) {
   const host = document.getElementById('opsHealth');
   if (!host) return;
   const checks = Array.isArray(data.checks) ? data.checks : [];
-  const failed = checks.filter(c => c.status !== 'ok').slice(0, 8);
+  const pending = checks.filter(c => c.status === 'revalidating');
+  const failed = checks.filter(c => c.status !== 'ok' && c.status !== 'revalidating').slice(0, 8);
+  const notices = pending.map(c => `<div class="summary-card revalidating"><strong>${escapeHtml(c.name.split('-')[0].toUpperCase())} 分流 · 重新驗證中</strong><small>IPsec 換鑰後正等待連續兩次探測成功，毋須手動操作。</small></div>`).join('');
+  if (!failed.length && notices && data.status === 'healthy') {
+    host.innerHTML = notices;
+    return;
+  }
   if (!failed.length) {
     if (data.status === 'healthy' && checks.length) {
       host.innerHTML = '<div class="summary-card ok"><small>營運健康</small><strong>正常</strong><small>所有核心檢查暫時正常。</small></div>';
@@ -26966,7 +27072,7 @@ function renderOpsHealth(data) {
     }
     return;
   }
-  host.innerHTML = failed.map(c => `<div class="warning-item"><b>${escapeHtml(c.name)}</b> <span class="badge ${badgeClass(c.status === 'fail' ? 'bad' : 'warn')}">${escapeHtml(c.status)}</span><br><span>${escapeHtml(c.detail || '')}</span><br><small><b>建議：</b>${escapeHtml(c.recommended_action || '')}</small></div>`).join('');
+  host.innerHTML = notices + failed.map(c => `<div class="warning-item"><b>${escapeHtml(c.name)}</b> <span class="badge ${badgeClass(c.status === 'fail' ? 'bad' : 'warn')}">${escapeHtml(c.status)}</span><br><span>${escapeHtml(c.detail || '')}</span><br><small><b>建議：</b>${escapeHtml(c.recommended_action || '')}</small></div>`).join('');
 }
 async function loadOpsHealth() {
   try {
@@ -28268,8 +28374,8 @@ def ui_summary():
     cfg = parse_config()
     health = ops_health()
     checks = {entry['name']: entry for entry in health.get('checks', [])}
-    states = {'ok': 'ok', 'warn': 'warn', 'fail': 'bad'}
-    labels = {'ok': '正常', 'warn': '需檢查', 'bad': '異常', 'unknown': '未知'}
+    states = {'ok': 'ok', 'warn': 'warn', 'fail': 'bad', 'revalidating': 'revalidating'}
+    labels = {'ok': '正常', 'warn': '需檢查', 'bad': '異常', 'unknown': '未知', 'revalidating': '重新驗證中'}
 
     def check_state(name):
         return states.get(checks.get(name, {}).get('status'), 'unknown')
@@ -28296,6 +28402,8 @@ def ui_summary():
                      'traffic_evidence': default, 'ipv6_state': ipv6_state})
 
     overall = {'healthy': 'ok', 'degraded': 'warn', 'unhealthy': 'bad'}.get(health.get('status'), 'unknown')
+    if overall == 'ok' and any(item['state'] == 'revalidating' for item in profiles):
+        overall = 'revalidating'
     if overall == 'ok' and not checks:
         overall = 'unknown'
     dns_states = [check_state('service-' + name) for name in ('AdGuardHome.service', 'smartdns.service')]
@@ -28306,8 +28414,8 @@ def ui_summary():
                   'detail': item['egress'].upper()} for item in profiles)
     warnings = [{'title': entry['name'].removeprefix('service-').replace('ai-', 'AI-', 1).replace('cn-', 'CN-', 1),
                  'detail': entry.get('detail', ''), 'next': entry.get('recommended_action', '')}
-                for entry in checks.values() if entry.get('status') != 'ok']
-    if not warnings and overall != 'ok':
+                for entry in checks.values() if entry.get('status') not in ('ok', 'revalidating')]
+    if not warnings and overall not in ('ok', 'revalidating'):
         warnings.append({'title': labels[overall] + '健康資料', 'detail': '請刷新並核對資料時間。'})
     dns = {'adguard': labels[dns_state], 'adguard_state': dns_state,
            'cache': 'SmartDNS', 'cache_state': check_state('adguard-cache-policy')}

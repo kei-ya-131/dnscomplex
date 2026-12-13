@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -37,6 +38,74 @@ class Lifecycle(unittest.TestCase):
         mod.RESTORE = self.root / 'var/lib/dnscomplex-restore'
         mod.LOCK = self.root / 'run/lock/maintenance.lock'
         return mod
+
+    def test_health_requires_verified_recovery_or_newer_identical_retry(self):
+        mod = self.module()
+        mod.systemctl = lambda *args: ''
+        def finish(action, payload, phase, rollback):
+            oid = mod.submit(action, payload)['operation_id']
+            mod.update(oid, phase=phase, rollback_state=rollback)
+            return oid
+        old = finish('update-geosite', {}, 'committed', 'not-needed')
+        failed = finish('update-geosite', {}, 'rolled-back', 'not-needed')
+        verified = finish('config', {'key':'value'}, 'rolled-back', 'verified')
+        finish('config', {}, 'committed', 'not-needed')
+        finish('update-geosite', {'other':True}, 'committed', 'not-needed')
+        ids = [old, failed, verified, '0'*32]
+        self.assertEqual(mod.resolved_failures(ids), [verified])
+        retry = finish('update-geosite', {}, 'committed', 'not-needed')
+        path = mod.OPERATIONS / retry / 'manifest.json'
+        newer = (mod.OPERATIONS / failed / 'manifest.json').stat().st_mtime_ns + 1000000000
+        os.utime(path, ns=(newer, newer))
+        self.assertEqual(mod.resolved_failures(ids), [failed, verified])
+        # The original result remains a failure in history.
+        self.assertFalse(mod.status(failed)['ok'])
+        path.chmod(0o644)
+        self.assertEqual(mod.resolved_failures(ids), [verified])
+        mod.RESTORE.mkdir(parents=True)
+        (mod.RESTORE / ('transaction.op.' + verified)).mkdir()
+        self.assertEqual(mod.resolved_failures(ids), [])
+
+    def test_health_keeps_unresolved_operations_visible(self):
+        mod = self.module()
+        mod.systemctl = lambda *args: ''
+        oid = mod.submit('update-geosite', {})['operation_id']
+        for phase in ('queued','applying','recovery-required','manual-intervention','rolled-back'):
+            mod.update(oid, phase=phase, rollback_state='failed')
+            self.assertEqual(mod.resolved_failures([oid]), [])
+        (mod.OPERATIONS / oid / 'manifest.json').write_text('not json')
+        self.assertEqual(mod.resolved_failures([oid]), [])
+
+    def test_health_filters_only_resolved_worker_units_via_emitted_helper(self):
+        mod = self.module()
+        mod.systemctl = lambda *args: ''
+        oid = mod.submit('config', {})['operation_id']
+        mod.update(oid, phase='rolled-back', rollback_state='verified')
+        unit = 'dnscomplex-operation@' + oid + '.service'
+        missing = 'dnscomplex-operation@' + '0'*32 + '.service'
+        guard = 'dnscomplex-operation-guard@' + oid + '.service'
+        helper = self.root / 'usr/local/libexec/dnscomplex-operation'
+        helper.parent.mkdir(parents=True)
+        helper.write_text(self.emitted('OPERATION_HELPER'))
+        script = SOURCE[SOURCE.index('def failed_unit_check():'):SOURCE.index('\nfor item in checks:', SOURCE.index('def failed_unit_check():'))]
+        def assess(units, code=0):
+            checks = []
+            def run(cmd, timeout):
+                if cmd[0] == 'systemctl':
+                    return subprocess.CompletedProcess(cmd, code, '\n'.join(u+' loaded failed failed' for u in units))
+                return subprocess.run(cmd, text=True, capture_output=True, timeout=timeout,
+                                      env=dict(os.environ, DNSCOMPLEX_FS_ROOT=str(self.root)))
+            def add_check(items, name, ok, severity, detail, action, **kwargs):
+                items.append((ok, detail))
+            exec(script, dict(run=run, checks=checks, add_check=add_check, re=re, sys=sys,
+                              fs_path=lambda path: str(self.root / path.lstrip('/'))))
+            return checks[0]
+        self.assertEqual(assess([unit]), (True,'failed_units='))
+        self.assertEqual(assess([unit, guard, missing, 'smartdns.service', 'other.service']),
+                         (False,'failed_units='+','.join([guard, missing, 'smartdns.service'])))
+        self.assertFalse(assess([], 1)[0])
+        helper.unlink()
+        self.assertEqual(assess([unit]), (False,'failed_units='+unit))
 
     def test_submission_is_private_fixed_action_and_read_only_status(self):
         mod = self.module()

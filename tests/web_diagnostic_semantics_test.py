@@ -108,6 +108,53 @@ if test_cmd; then exit 0; else exit $?; fi
         self.assertEqual(by_name['Default']['state'], 'ok')
         self.assertTrue(any('CN' in item['title'] for item in data['warnings']))
 
+    def test_rekey_time_gate_identity_and_probe_bounds(self):
+        import hashlib, ipaddress, re
+        scope = dict(hashlib=hashlib, ipaddress=ipaddress, re=re)
+        exec(SOURCE[SOURCE.index('def profile_dataplane_identity('):SOURCE.index('def ipsec_interface_up(')], scope)
+        vip = '10.1.7.95'
+        pending = scope['rekey_pending']
+        for profile, ike, child in [('ai', 38, 920), ('cn', 920, 38)]:
+            sas = f"""{profile}: #106, ESTABLISHED, IKEv2, fixture
+  local 'test' @ 192.0.2.1[4500] [{vip}]
+  established {ike}s ago
+  {profile}: #58, reqid 2, INSTALLED, TUNNEL-in-UDP, ESP
+    installed {child}s ago, rekeying in 2450s
+"""
+            state = scope['ipsec_sa_state'](sas, profile)
+            current = scope['profile_dataplane_identity'](profile, vip, sas)
+            old = scope['profile_dataplane_identity'](profile, vip, sas.replace('#106', '#104').replace('#58', '#57'))
+            state.update(ok=True, dataplane_identity=current)
+            self.assertEqual(state['sa_age'], 38)
+            self.assertTrue(pending(state, True, vip, old, 2, 58))
+            self.assertTrue(pending(state, True, vip, current, 1, 15))
+            self.assertTrue(pending(dict(state,sa_age=180), True, vip, current, 1, 50))
+            for change, gate, address, identity, count, age in [
+                ({}, False, vip, current, 1, 15), ({'ok':False}, True, vip, old, 2, 58),
+                ({}, True, '10.0.0.2', old, 2, 58), ({}, True, vip, old, 2, 181),
+                ({}, True, vip, old, 2, 5), ({}, True, vip, 'bad', 2, 58),
+                ({}, True, vip, current, 2, 15), ({}, True, vip, current, 0, 15),
+                ({'sa_age':None}, True, vip, current, 1, 15),
+                ({'sa_age':181}, True, vip, current, 1, 15)]:
+                self.assertFalse(pending(dict(state, **change), gate, address, identity, count, age))
+
+    def test_rekey_summary_preserves_other_faults(self):
+        mod = web_module(self.root)
+        mod.parse_config = lambda: {}
+        data = {'status':'healthy', 'checks':[
+            {'name':'ai-ipsec-selected-egress', 'status':'ok'},
+            {'name':'ai-ipsec-dataplane-probe', 'status':'revalidating', 'detail':'gate=open'}]}
+        mod.ops_health = lambda: data
+        result = mod.ui_summary()
+        self.assertEqual(result['cards'][0]['value'], '重新驗證中')
+        self.assertEqual(result['profiles'][0]['status'], '重新驗證中')
+        self.assertEqual(result['warnings'], [])
+        data['status'] = 'degraded'
+        data['checks'].append({'name':'failed-systemd-units', 'status':'warn'})
+        result = mod.ui_summary()
+        self.assertEqual(result['status'], 'warn')
+        self.assertEqual([w['title'] for w in result['warnings']], ['failed-systemd-units'])
+
     def test_xray_service_active_without_traffic_evidence_is_unknown(self):
         mod = web_module(self.root)
         mod.parse_config = lambda: {'AI_EGRESS_MODE': 'xray'}
@@ -136,6 +183,14 @@ global.setTimeout = callback => { callback(); return 1; };
         script = harness+JS+'\n(async()=>{\n'+body+'\n})().catch(err=>{console.error(err); process.exitCode=1});'
         result = subprocess.run(['node','-e',script],text=True,capture_output=True)
         self.assertEqual(result.returncode,0,result.stderr)
+
+    def test_rekey_blue_and_failed_check_both_visible(self):
+        self.js("""renderOpsHealth({status:'degraded', checks:[
+          {name:'ai-ipsec-dataplane-probe',status:'revalidating'},
+          {name:'disk',status:'warn'}]});
+        assert.match(node('opsHealth').innerHTML, /重新驗證中/);
+        assert.match(node('opsHealth').innerHTML, /disk/);
+        assert.equal(badgeClass('revalidating'),'revalidating');""")
 
     def test_unavailable_health_does_not_show_all_checks_normal(self):
         self.js('''for (const value of [{status:'unhealthy'}, {status:'unknown',checks:[]}, {status:'healthy', checks:[]}]) {
