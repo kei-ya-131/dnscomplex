@@ -22,8 +22,22 @@ const denied = /City Not Allowed/i;
 const loginNeededExit = 3;
 
 async function availableRegions(page) {
-  const names = await page.locator('h3').evaluateAll(nodes => nodes.filter(node =>
+  const readNames = () => page.locator('h3').evaluateAll(nodes => nodes.filter(node =>
     /\d+\s*(Locations?|位置|地点|地點)/i.test(node.parentElement.innerText)).map(node => node.textContent.trim()));
+  // The dashboard heading can appear before the asynchronous location cards.
+  const deadline = performance.now() + 15000;
+  let names = [], previous = [], ready = false;
+  while (performance.now() < deadline) {
+    names = await readNames();
+    if (names.length && names.length === previous.length &&
+        names.every((name, i) => name === previous[i]) && performance.now() < deadline) {
+      ready = true;
+      break;
+    }
+    previous = names;
+    await new Promise(resolve => setTimeout(resolve, 500));
+  }
+  if (!ready) throw new Error('Country list did not finish loading');
   if (!names.length || names.length > 250 || new Set(names).size !== names.length) throw new Error('Invalid country list');
   const codes = new Map(Object.entries({'hong kong (sar)':'HK', 'turkey':'TR', 'czech republic':'CZ',
     'brunei darussalam':'BN', 'british virgin islands':'VG', 'south korea':'KR', 'bosnia and herzegovina':'BA', 'united arab emirates':'AE'}));

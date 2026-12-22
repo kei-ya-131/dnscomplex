@@ -2,7 +2,7 @@
 set -euo pipefail
 IFS=$'\n\t'
 
-DNSCOMPLEX_VERSION="0.5.0"
+DNSCOMPLEX_VERSION="0.5.1"
 DNSCOMPLEX_ROOT="${DNSCOMPLEX_ROOT:-}"
 CONFIG_PATH=""
 DRY_RUN=0
@@ -18456,10 +18456,16 @@ usr/local/lib/dnscomplex-web
 usr/local/lib/dnscomplex-config
 usr/local/lib/dnscomplex-redact
 usr/local/sbin/dnscomplex
-opt/AdGuardHome
 var/lib/smartdns
 var/lib/dnscomplex
 EOF
+  # Automatic rollback owns the executable and /etc configuration, never
+  # the running server's query history, filters, statistics or sessions.
+  if [[ "${1:-full}" == transaction ]]; then
+    printf '%s\n' opt/AdGuardHome/AdGuardHome
+  else
+    printf '%s\n' opt/AdGuardHome
+  fi
 }
 
 optional_backup_paths() {
@@ -18651,6 +18657,14 @@ for name, _ in members:
 PY
 }
 
+validate_adguard_binary_path() {
+  local home
+  home=$(fs_path /opt/AdGuardHome)
+  [[ ! -L "${home%/*}" && ! -L "$home" && ! -L "$home/AdGuardHome" &&
+     ( ! -e "$home/AdGuardHome" || -f "$home/AdGuardHome" ) ]] ||
+    die "unsafe AdGuard Home executable path"
+}
+
 snapshot_copy() {
   local stage=$1 rel=$2 src dst
   src=$(fs_path "/$rel")
@@ -18709,7 +18723,20 @@ validate_backup_manifest() {
   allowed_file=$(mktemp "$stage/.dnscomplex-backup/.allowed-paths.XXXXXX")
   optional_file=$(mktemp "$stage/.dnscomplex-backup/.optional-paths.XXXXXX")
   recorded_file=$(mktemp "$stage/.dnscomplex-backup/.recorded-paths.XXXXXX")
-  managed_backup_paths >"$allowed_file"
+  local scope=${3:-full}
+  if [[ "$scope" == auto ]]; then
+    scope=full
+    if grep -Fqx -e $'present\topt/AdGuardHome/AdGuardHome' -e $'absent\topt/AdGuardHome/AdGuardHome' "$manifest"; then
+      scope=transaction
+    fi
+  fi
+  if [[ "$scope" == transaction ]]; then
+    validate_adguard_binary_path
+    [[ ! -L "$stage/opt/AdGuardHome" && ! -L "$stage/opt/AdGuardHome/AdGuardHome" &&
+       ( ! -e "$stage/opt/AdGuardHome/AdGuardHome" || -f "$stage/opt/AdGuardHome/AdGuardHome" ) ]] ||
+      die "unsafe AdGuard Home executable in transaction"
+  fi
+  managed_backup_paths "$scope" >"$allowed_file"
   optional_backup_paths >"$optional_file"
 
   while IFS=$'\t' read -r status rel extra; do
@@ -19034,7 +19061,7 @@ restore_v2_backup() (
   trap restore_transaction_exit EXIT
   trap 'exit 130' HUP INT TERM
 
-  validate_backup_manifest "$stage" "$mode"
+  validate_backup_manifest "$stage" "$mode" auto
   verify_restore_recovery_helper
   state_dir=$(restore_state_directory)
   [[ ! -L "$state_dir" ]] || die "restore state directory must not be a symlink"
@@ -19290,7 +19317,7 @@ update_software_impl() {
   UPDATED_SERVICES=()
   before=$(mktemp -d "${TMPDIR:-/var/tmp}/dnscomplex-software-backup.XXXXXX")
   update_software_stage "backup current config and release binaries"
-  if ! backup_cmd "$before/dnscomplex-pre-update.tar.gz"; then
+  if ! backup_cmd "$before/dnscomplex-pre-update.tar.gz" transaction; then
     rm -rf "$before"
     die "software update stopped because the pre-update backup failed"
   fi
@@ -19528,8 +19555,9 @@ soak_cmd() {
 backup_cmd() {
   need_root
   local output=${1:-"/var/backups/dnscomplex-$(date +%Y%m%d-%H%M%S).tar.gz"}
-  local output_dir output_base
+  local output_dir output_base scope=${2:-full}
   acquire_maintenance_lock
+  if [[ "$scope" == transaction ]]; then validate_adguard_binary_path; fi
   output_dir=$(dirname "$output")
   output_base=$(basename "$output")
   mkdir -p "$output_dir"
@@ -19564,7 +19592,7 @@ backup_cmd() {
       else
         printf 'absent\t%s\n' "$rel" >>"$stage/.dnscomplex-backup/manifest.tsv"
       fi
-    done < <(managed_backup_paths)
+    done < <(managed_backup_paths "$scope")
     snapshot_service_state "$stage/.dnscomplex-backup/service-state.tsv"
     archive_paths=("./.dnscomplex-backup" "${archive_paths[@]}")
 
@@ -19580,7 +19608,7 @@ backup_cmd() {
     fi
 
     ((present_count > 0)) || die "no dnscomplex state was available to back up"
-    validate_backup_manifest "$stage"
+    validate_backup_manifest "$stage" standard "$scope"
     tar -czf "$temp_output" -C "$stage" -- "${archive_paths[@]}"
     validate_backup_archive "$temp_output"
     if tar -tzf "$temp_output" | grep -Eq 'metrics[.]sqlite3-(wal|shm|journal)$'; then
@@ -19821,7 +19849,7 @@ state_transaction_verify_backup_cmd() (
   validate_backup_archive "$archive"
   stage=$(mktemp -d "${TMPDIR:-/var/tmp}/dnscomplex-transaction-verify.XXXXXX")
   tar -xzf "$archive" -C "$stage"
-  validate_backup_manifest "$stage"
+  validate_backup_manifest "$stage" standard transaction
   # Ensure recovery can at least stage the uncompressed data before mutation.
   python3 - "$archive" "$(fs_path /var/lib/dnscomplex-operations)" <<'BACKUP_SPACE'
 import shutil
@@ -19850,7 +19878,7 @@ operation_prepare_cmd() {
   verify_restore_recovery_helper || return $?
   config_target=$(fs_path /etc/dnscomplex/config.env) || return $?
   [[ "$CONFIG" == "$config_target" ]] || return 2
-  state_transaction_manager_cmd backup_cmd "$operation/backup.tar.gz" || return $?
+  state_transaction_manager_cmd backup_cmd "$operation/backup.tar.gz" transaction || return $?
   state_transaction_manager_cmd state_transaction_verify_backup_cmd "$operation/backup.tar.gz" || return $?
   state_operation_record_cmd prepare "$operation" "$action" "$CONFIG" "$config_target"
 }
@@ -19864,7 +19892,7 @@ operation_journal_cmd() (
   trap 'rm -rf -- "$stage"' EXIT
   validate_backup_archive "$operation/backup.tar.gz"
   tar -xzf "$operation/backup.tar.gz" -C "$stage"
-  validate_backup_manifest "$stage"
+  validate_backup_manifest "$stage" standard transaction
   mkdir -p -- "$state_dir"
   chmod 0700 "$state_dir"
   transaction="$state_dir/.operation-prep.${operation##*/}"
@@ -19999,7 +20027,7 @@ state_transaction_cmd() {
   local DNSCOMPLEX_OPERATION_ID=$operation_id
   export DNSCOMPLEX_OPERATION_ID
   archive="$operation/backup.tar.gz"
-  state_transaction_manager_cmd backup_cmd "$archive" || rc=$?
+  state_transaction_manager_cmd backup_cmd "$archive" transaction || rc=$?
   if ((rc == 0)); then
     state_transaction_manager_cmd state_transaction_verify_backup_cmd "$archive" || rc=$?
   fi
@@ -20178,7 +20206,7 @@ main() {
     apply-config-json) apply_config_json_cmd "$@" ;;
     render-config) render_config_cmd "$@" ;;
     support-bundle) support_bundle_cmd "$@" ;;
-    backup) backup_cmd "$@" ;;
+    backup) [[ $# -le 1 ]] || die "usage: dnscomplex backup [OUTPUT_TAR_GZ]"; backup_cmd "$@" ;;
     restore) restore_cmd "$@" ;;
     network-ready) network_ready_cmd "$@" ;;
     ipsec-ready) ipsec_ready_cmd "$@" ;;
@@ -25650,8 +25678,22 @@ const denied = /City Not Allowed/i;
 const loginNeededExit = 3;
 
 async function availableRegions(page) {
-  const names = await page.locator('h3').evaluateAll(nodes => nodes.filter(node =>
+  const readNames = () => page.locator('h3').evaluateAll(nodes => nodes.filter(node =>
     /\d+\s*(Locations?|位置|地点|地點)/i.test(node.parentElement.innerText)).map(node => node.textContent.trim()));
+  // The dashboard heading can appear before the asynchronous location cards.
+  const deadline = performance.now() + 15000;
+  let names = [], previous = [], ready = false;
+  while (performance.now() < deadline) {
+    names = await readNames();
+    if (names.length && names.length === previous.length &&
+        names.every((name, i) => name === previous[i]) && performance.now() < deadline) {
+      ready = true;
+      break;
+    }
+    previous = names;
+    await new Promise(resolve => setTimeout(resolve, 500));
+  }
+  if (!ready) throw new Error('Country list did not finish loading');
   if (!names.length || names.length > 250 || new Set(names).size !== names.length) throw new Error('Invalid country list');
   const codes = new Map(Object.entries({'hong kong (sar)':'HK', 'turkey':'TR', 'czech republic':'CZ',
     'brunei darussalam':'BN', 'british virgin islands':'VG', 'south korea':'KR', 'bosnia and herzegovina':'BA', 'united arab emirates':'AE'}));

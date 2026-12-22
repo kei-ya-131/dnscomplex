@@ -9,6 +9,7 @@ import re
 import signal
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import unittest
@@ -248,6 +249,49 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main "$@"; fi
             mod.update(oid,phase='preparing')
             mod.prepare(oid,fd)
         return mod,installed,oid
+
+    def test_manual_backup_still_restores_adguard_data(self):
+        mod, _ = self.facilities()
+        data = self.root / 'opt/AdGuardHome/data'
+        data.mkdir(parents=True)
+        log = data / 'querylog.json'
+        log.write_bytes(b'original')
+        archive = self.root / 'full.tar.gz'
+        for action in ('backup', 'restore'):
+            result = subprocess.run(['bash', '-c', 'source "$1"; "$2" "$3"', '_',
+                                     str(mod.MANAGER), action + '_cmd', str(archive)],
+                                    env=self.env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            if action == 'backup':
+                log.write_bytes(b'changed')
+        self.assertEqual(log.read_bytes(), b'original')
+
+    def test_operation_excludes_adguard_runtime_and_recovers_binary(self):
+        home = self.root / 'opt/AdGuardHome'
+        data = home / 'data'
+        data.mkdir(parents=True)
+        binary = home / 'AdGuardHome'
+        binary.write_bytes(b'original')
+        log = data / 'querylog.json'
+        log.write_bytes(b'old')
+        (data / 'querylog.json.1').write_bytes(b'rotated')
+        (data / 'stats.db').write_bytes(b'stats')
+        mod, _, oid = self.prepare_fixture()
+        with tarfile.open(mod.OPERATIONS / oid / 'backup.tar.gz') as archive:
+            names = [n.removeprefix('./') for n in archive.getnames()]
+        self.assertIn('opt/AdGuardHome/AdGuardHome', names)
+        self.assertFalse(any(n.startswith('opt/AdGuardHome/data') for n in names))
+        journal = mod.RESTORE / ('transaction.op.' + oid)
+        targets = [line.split('\t')[1] for line in (journal / 'entries.tsv').read_text().splitlines()]
+        self.assertIn(str(binary), targets)
+        self.assertNotIn(str(home), targets)
+        binary.write_bytes(b'candidate')
+        log.write_bytes(b'new query')
+        inode = log.stat().st_ino
+        self.assertEqual(mod.recover(oid), 0)
+        self.assertEqual(binary.read_bytes(), b'original')
+        self.assertEqual(log.read_bytes(), b'new query')
+        self.assertEqual(log.stat().st_ino, inode)
 
     def test_prepared_no_write_and_duplicate_recovery_preserve_terminal(self):
         mod,_,oid=self.prepare_fixture()

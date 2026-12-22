@@ -114,3 +114,20 @@ test('expired session sends one official form, latches a failed attempt and igno
     await rm(folder,{recursive:true,force:true});
   }
 });
+
+test('dashboard heading appears before region cards', async () => {
+  const browser = await chromium.launch();
+  const folder = await mkdtemp(join(tmpdir(), 'delayed-'));
+  try {
+    const page = await browser.newPage();
+    await page.setContent(portalPage(false)
+      .replace('const regions =', 'setTimeout(() => { const regions =')
+      .replace('</script>', '}, 1500);</script>'));
+    const result = await collectToFile(page, join(folder, 'catalog.json'), true);
+    assert.equal(new Set(result.candidates.map(node => node.country)).size, 6);
+    assert.equal(result.candidates.length, 8);
+  } finally {
+    await browser.close();
+    await rm(folder, { recursive: true, force: true });
+  }
+});

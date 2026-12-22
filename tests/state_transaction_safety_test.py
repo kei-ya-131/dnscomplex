@@ -322,14 +322,25 @@ state_transaction_cmd synthetic candidate
         managed = self.root / 'etc/sing-box/config.json'
         managed.parent.mkdir(parents=True)
         managed.write_text('before')
+        data = self.root / 'opt/AdGuardHome/data'
+        data.mkdir(parents=True)
+        log = data / 'querylog.json'
+        log.write_text('initial')
+        inode = log.stat().st_ino
         result = self.shell(r'''
 need_root() { :; }
-candidate() { printf changed >"$(fs_path /etc/sing-box/config.json)"; printf 'INVALID CONFIG (' >"$CONFIG"; return 41; }
+candidate() {
+  printf recent >>"$(fs_path /opt/AdGuardHome/data/querylog.json)"
+  printf candidate >"$(fs_path /opt/AdGuardHome/AdGuardHome)"
+  printf changed >"$(fs_path /etc/sing-box/config.json)"; printf 'INVALID CONFIG (' >"$CONFIG"; return 41; }
 if state_transaction_cmd synthetic candidate; then exit 0; else exit $?; fi
 ''', PATH=str(fakebin) + os.pathsep + os.environ['PATH'])
         self.assertEqual(result.returncode, 41, result.stderr)
         self.assertEqual(managed.read_text(), 'before')
         self.assertEqual(self.config.read_text(), 'WAN_IFACE=eth0\n')
+        self.assertEqual(log.read_text(), 'initialrecent')
+        self.assertEqual(log.stat().st_ino, inode)
+        self.assertFalse((data.parent / 'AdGuardHome').exists())
         record = json.loads(self.records()[0].read_text())
         self.assertEqual(record['phase'], 'rolled-back')
         self.assertFalse((self.records()[0].parent / 'backup.tar.gz').exists())
