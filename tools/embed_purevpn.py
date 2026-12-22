@@ -29,6 +29,11 @@ def render():
         (ROOT / "tools" / name, "/usr/local/share/dnscomplex/purevpn")
         for name in ("purevpn_collect.cjs", "purevpn_server.py")
     )
+    files.extend(
+        (ROOT / "tools" / "regions" / name, "/usr/local/share/dnscomplex/regions")
+        for name in ("daemon.py", "network.py", "policy.py", "resolver.py", "regions.html",
+                     "dnscomplex-regions.service", "enable.sh")
+    )
     lines = [START, "render_purevpn_payload() {\n"]
     for source, dest in files:
         data = source.read_text()

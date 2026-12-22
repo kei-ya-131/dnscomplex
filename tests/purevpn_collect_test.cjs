@@ -80,3 +80,37 @@ test('collects each eligible city and preserves the prior export if the portal r
     await rm(folder, { recursive: true, force: true });
   }
 });
+
+test('expired session sends one official form, latches a failed attempt and ignores a redirected origin', async () => {
+  const { signIn } = require('../tools/purevpn_collect.cjs');
+  const folder = await mkdtemp(join(tmpdir(), 'member-signin-'));
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage();
+    const form = '<form method="post"><input name="loginId"><input name="password" type="password"><button>Login</button></form>';
+    await writeFile(join(folder,'membership.json'),JSON.stringify({email:'fixture@example.org',password:'fixture'}),{mode:0o600});
+    let sent=0;
+    await page.route('**/*', route=>{
+      if(route.request().method()==='POST')sent++;
+      return route.fulfill({contentType:'text/html',body:form});
+    });
+    await page.goto('https://example.org/');
+    assert.equal(await signIn(page,folder),false);
+    await page.goto('https://auth.purevpn.com/login');
+    await page.evaluate(()=>document.body.insertAdjacentHTML('beforeend','<iframe src="/recaptcha"></iframe>'));
+    assert.equal(await signIn(page,folder),false);
+    assert.equal(sent,0);
+    await page.locator('iframe').evaluate(el=>el.remove());
+    page.waitForURL=async()=>{throw Error('MFA')};
+    await assert.rejects(signIn(page,folder),/MFA/);
+    assert.equal(await signIn(page,folder),false);
+    assert.equal(sent,1);
+    await rm(join(folder,'login-required'));
+    page.waitForURL=async predicate=>assert.ok(predicate(new URL('https://my.purevpn.com/v2/dashboard/')));
+    assert.equal(await signIn(page,folder),true);
+    assert.equal(sent,2);
+  } finally {
+    await browser.close();
+    await rm(folder,{recursive:true,force:true});
+  }
+});

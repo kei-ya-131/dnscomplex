@@ -22,3 +22,19 @@
 在「AI／CN 分流」選擇地區或城市，以單一節點測試或啟動全量實測。測試使用現有 IKEv2 設定。AI 按實際服務探測結果推薦合格節點。CN 按實際出口驗證中國大陸地區。PureVPN 清單上的「中國」城市標籤不代表出口位於中國大陸；沒有通過驗證的節點時，選擇器會拒絕套用並保留現有 CN 設定。選擇套用後由各 profile 分開驗證候選隧道，失敗時保留或回復原本的出口設定。
 
 如需核對 installer 是否包含目前的 PureVPN 程式碼，在 repo 執行 `python3 tools/embed_purevpn.py --check`。
+
+## v0.5.0 工作階段與入口升級
+
+既有入口先確認沒有進行中的收集或登入，在完成主程式升級後以 root 執行。保留原有 HTTPS 來源設定、瀏覽器目錄及帳密。若檢查失敗，從顯示的備份目錄還原兩個檔案並重啟服務。
+
+```bash
+set -e
+backup=$(mktemp -d /var/backups/dnscomplex-portal.XXXXXX)
+echo "$backup"
+cp -p /opt/dnscomplex-purevpn/purevpn_{server.py,collect.cjs} "$backup/"
+install -m 0644 /usr/local/share/dnscomplex/purevpn/purevpn_{server.py,collect.cjs} /opt/dnscomplex-purevpn/
+systemctl restart dnscomplex-purevpn
+systemctl is-active dnscomplex-purevpn
+```
+
+會員帳密為選填，儲存在專用服務帳號的 `membership.json`，權限為 0600，主機管理員可讀。儲存後服務每小時檢查上次登入時間，達四小時便嘗試確認官方工作階段。每日清單更新仍然獨立執行。供應商可能要求額外驗證，登入失敗後請手動完成驗證或更正帳密。已啟用地區分流時，管理首頁亦會提示。登入確認後畫面會自動收起，清單完成前保留舊資料。

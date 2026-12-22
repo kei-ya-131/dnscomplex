@@ -34,7 +34,7 @@ CORE = (
     'rule_preview', 'support_bundle_web', 'gateway_registry', 'gateway_report',
     'gateway_rollout', 'lan_path_probe', 'policy_rollout', 'ops_alerting',
     'secret_file_creation', 'secret_reference', 'metrics_resource_boundary', 'purevpn_selector',
-    'purevpn_probe', 'purevpn_server',
+    'purevpn_probe', 'purevpn_server', 'regions',
 )
 SERVICES = (
     ('apple_ai_domain_sources', ['--native-srs']),

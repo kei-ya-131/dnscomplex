@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 'use strict';
 
-const { lstat, mkdir, mkdtemp, rename, rm, writeFile } = require('node:fs/promises');
+const { lstat, readFile, mkdir, mkdtemp, rename, rm, writeFile } = require('node:fs/promises');
 const { dirname, join, resolve } = require('node:path');
 const { parseArgs } = require('node:util');
 
@@ -21,8 +21,26 @@ const cancel = /^(?:Cancel|取消)$/i;
 const denied = /City Not Allowed/i;
 const loginNeededExit = 3;
 
+async function availableRegions(page) {
+  const names = await page.locator('h3').evaluateAll(nodes => nodes.filter(node =>
+    /\d+\s*(Locations?|位置|地点|地點)/i.test(node.parentElement.innerText)).map(node => node.textContent.trim()));
+  if (!names.length || names.length > 250 || new Set(names).size !== names.length) throw new Error('Invalid country list');
+  const codes = new Map(Object.entries({'hong kong (sar)':'HK', 'turkey':'TR', 'czech republic':'CZ',
+    'brunei darussalam':'BN', 'british virgin islands':'VG', 'south korea':'KR', 'bosnia and herzegovina':'BA', 'united arab emirates':'AE'}));
+  const display = new Intl.DisplayNames(['en'], {type:'region', fallback:'none'});
+  for (const a of 'ABCDEFGHIJKLMNOPQRSTUVWXYZ') for (const b of 'ABCDEFGHIJKLMNOPQRSTUVWXYZ') {
+    const label = display.of(a+b);
+    if (label) codes.set(label.toLowerCase(), a+b);
+  }
+  return names.map(name => {
+    const region = codes.get(name.toLowerCase());
+    if (!region) throw new Error('Unrecognized provider country: ' + name);
+    return {name, region, profile: regions.find(row => row.region === region)?.profile ?? 'custom'};
+  });
+}
+
 async function listCities(page, name) {
-  const country = page.getByRole('heading', { name, exact: true, level: 3 });
+  const country = page.getByRole('heading', { name, exact: true, level: 3 }).first();
   const countText = await country.locator('..').innerText();
   const count = Number(countText.match(/(\d+)\s*(?:Locations?|位置|地点|地點)/i)?.[1]);
   if (!Number.isSafeInteger(count) || count < 1 || count > 100) {
@@ -48,7 +66,7 @@ async function listCities(page, name) {
 }
 
 async function readCity(page, name, city) {
-  const heading = page.getByRole('heading', { name: city, exact: true, level: 3 });
+  const heading = page.getByRole('heading', { name: city, exact: true, level: 3 }).last();
   const dialog = page.getByRole('dialog');
   await heading.locator('../../..').getByRole('button', { name: download }).click();
   await dialog.getByRole('combobox').selectOption({ label: 'IKEV' });
@@ -74,14 +92,14 @@ async function readCity(page, name, city) {
   return server;
 }
 
-async function collectToFile(page, outputPath) {
+async function collectToFile(page, outputPath, all = false) {
   await page.getByRole('heading', { name: /^(?:Manual Configuration|手动配置|手動設定)$/i, level: 2 }).waitFor();
   const candidates = [];
   const excluded = [];
-  for (const { profile, region, name, cities } of regions) {
+  for (const { profile, region, name, cities } of all ? await availableRegions(page) : regions) {
     const listed = await listCities(page, name);
     for (const city of cities ?? listed) {
-      const entry = { profile, region, city };
+      const entry = { profile, region, city, ...(all ? {country: name} : {}) };
       if (!listed.includes(city)) {
         excluded.push({ ...entry, reason: 'city-not-listed' });
         continue;
@@ -113,6 +131,37 @@ async function collectToFile(page, outputPath) {
   return report;
 }
 
+const authOrigin = 'https://auth.purevpn.com';
+async function signIn(page, directory) {
+  const file = join(directory, 'membership.json');
+  const blocked = join(directory, 'login-required');
+  try {
+    await lstat(blocked);
+    return false;
+  } catch (e) { if (e.code !== 'ENOENT') return false; }
+  let details;
+  try {
+    const info = await lstat(file);
+    if (!info.isFile() || info.uid !== process.getuid() || info.mode & 0o077 || info.size>8192) return false;
+    details = JSON.parse(await readFile(file,'utf8'));
+  } catch { return false; }
+  if (new URL(page.url()).origin !== authOrigin) return false;
+  const form = page.locator('form:has(input[name=loginId]):has(input[name=password])');
+  await form.waitFor({timeout:8000});
+  if (!await form.evaluate((el,origin) => location.origin===origin &&
+          new URL(el.action).origin===origin && el.method.toLowerCase()==='post',authOrigin)) return false;
+  // Leave interactive verification to the operator, without submitting credentials.
+  if (await page.locator('iframe[src*="recaptcha"]:visible,iframe[src*="hcaptcha"]:visible,iframe[src*="challenges.cloudflare.com"]:visible,input[autocomplete="one-time-code"]:visible').count()) return false;
+  // An ambiguous response, MFA or a challenge must never replay the password.
+  await writeFile(blocked,'1',{flag:'wx',mode:0o600});
+  await form.locator('input[name=loginId]').fill(details.email);
+  await form.locator('input[name=password]').fill(details.password);
+  if (new URL(page.url()).origin!==authOrigin) return false;
+  await form.getByRole('button',{name:/^(Login|Log in|登入|登录)$/i}).click({timeout:8000});
+  await page.waitForURL(url => url.origin===portal && url.pathname.startsWith('/v2/dashboard/'),{timeout:25000});
+  return true;
+}
+
 async function main() {
   const { values, positionals } = parseArgs({
     allowPositionals: true,
@@ -121,6 +170,7 @@ async function main() {
       profile: { type: 'string' },
       headless: { type: 'boolean' },
       background: { type: 'boolean' },
+      'check-session': { type: 'boolean' },
     },
   });
   const usage = 'Usage: node tools/purevpn_collect.cjs [--profile DIRECTORY] [--headless | --background] OUTPUT.json';
@@ -129,7 +179,7 @@ async function main() {
     return;
   }
   const unattended = values.headless || values.background;
-  if (positionals.length !== 1 || (unattended && !values.profile) || (values.headless && values.background)) throw new Error(usage);
+  if ((values['check-session'] && !values.background) || positionals.length !== 1 || (unattended && !values.profile) || (values.headless && values.background)) throw new Error(usage);
   const { chromium } = require('playwright');
   const launch = { headless: Boolean(values.headless) };
   if (process.env.PUREVPN_CHROMIUM_PATH) {
@@ -153,7 +203,30 @@ async function main() {
     }
     const page = context.pages()[0] ?? await context.newPage();
     page.setDefaultTimeout(8000);
-    await page.goto(`${portal}${manualPath}`, { waitUntil: 'domcontentloaded' });
+    const state = values.profile && resolve(values.profile)==='/var/lib/dnscomplex-purevpn/browser' && dirname(resolve(values.profile));
+    for (let attempt=0;;attempt++) {
+      try {
+        await page.goto(portal+manualPath,{waitUntil:'domcontentloaded', timeout:20000});
+        break;
+      } catch {
+        if (attempt || !unattended) throw new Error('Portal network unavailable');
+        await new Promise(resolve=>setTimeout(resolve,3000));
+      }
+    }
+    if (state && unattended) {
+      // The portal may redirect to its login provider after DOMContentLoaded.
+      await page.waitForFunction(({authOrigin,portal})=>location.origin===authOrigin ||
+        (location.origin===portal && [...document.querySelectorAll('h2')].some(h=>
+          /^(?:Manual Configuration|手动配置|手動設定)$/i.test(h.textContent.trim()))),
+        {authOrigin,portal},{timeout:12000}).catch(()=>{});
+    }
+    if (state && unattended && new URL(page.url()).origin===authOrigin) {
+      if (!await signIn(page,state).catch(()=>false)) {
+        await writeFile(join(state,'login-required'),'1',{mode:0o600});
+        process.exitCode=loginNeededExit;
+        throw new Error('Manual sign-in or verification required');
+      }
+    }
     if (!unattended) console.error('If the official PureVPN page asks you to sign in or verify, complete it in the browser window.');
     try {
       await page.waitForFunction(({ origin, path }) => {
@@ -163,16 +236,22 @@ async function main() {
           /^(?:Manual Configuration|手动配置|手動設定)$/i.test(heading.textContent.trim()));
       }, { origin: portal, path: manualPath }, { timeout: unattended ? 12000 : 300000 });
       if (new URL(page.url()).pathname !== manualPath) {
-        await page.goto(`${portal}${manualPath}`, { waitUntil: 'domcontentloaded' });
+        await page.goto(portal+manualPath,{waitUntil:"domcontentloaded",timeout:20000});
       }
       await page.getByRole('heading', { name: /^(?:Manual Configuration|手动配置|手動設定)$/i, level: 2 }).waitFor();
     } catch {
       if (new URL(page.url()).origin === 'https://auth.purevpn.com') {
+        if (state) await writeFile(join(state,'login-required'),'1',{mode:0o600});
         process.exitCode = loginNeededExit;
       }
       throw new Error('The PureVPN member page is unavailable or requires sign-in. Run the headed command to complete sign-in and verification.');
     }
-    const report = await collectToFile(page, positionals[0]);
+    if (state && new URL(page.url()).origin===portal) {
+      await rm(join(state,'login-required'),{force:true});
+      await writeFile(join(state,'last-session'),new Date().toISOString(),{mode:0o600});
+    }
+    if (values['check-session']) return;
+    const report = await collectToFile(page, positionals[0], true);
     console.log(`Collected ${report.candidates.length} candidates (${report.excluded.length} excluded) to ${positionals[0]}`);
   } finally {
     if (browser) await browser.close();
@@ -187,4 +266,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { collectToFile };
+module.exports = { collectToFile, signIn };

@@ -2,7 +2,7 @@
 set -euo pipefail
 IFS=$'\n\t'
 
-DNSCOMPLEX_VERSION="0.4.4"
+DNSCOMPLEX_VERSION="0.5.0"
 DNSCOMPLEX_ROOT="${DNSCOMPLEX_ROOT:-}"
 CONFIG_PATH=""
 DRY_RUN=0
@@ -1438,7 +1438,7 @@ install_packages() {
     install -y \
     ca-certificates curl jq tar unzip iproute2 nftables conntrack dnsmasq radvd kmod \
     strongswan-swanctl strongswan-charon libcharon-extra-plugins libstrongswan-extra-plugins \
-    cron dnsutils python3 coreutils util-linux python3-yaml python3-bcrypt
+    cron dnsutils python3 coreutils util-linux python3-yaml python3-bcrypt python3-dnspython
   if [[ "$DNSCOMPLEX_WEB_TLS_MODE" == "managed" ]]; then
     install_private_deb_tool caddy caddy dnscomplex-web-caddy || die "unable to install the private management HTTPS executable"
   fi
@@ -24296,6 +24296,8 @@ def catalog():
         if not isinstance(item, dict):
             raise Reject('節點清單格式不正確。')
         profile, region, city, host = (item.get(key) for key in ('profile', 'region', 'city', 'hostname'))
+        if profile == 'custom':
+            continue  # Managed only through the dedicated region picker.
         if (not all(isinstance(value, str) for value in (profile, region, city, host)) or
                 region not in PROFILES.get(profile, ()) or not HOST.fullmatch(host) or
                 not city or len(city) > 80 or not city.isprintable() or (profile, host) in seen):
@@ -25201,6 +25203,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import socket
 from urllib.parse import parse_qs, urlsplit
 
 DIRECTORY = Path('/opt/dnscomplex-purevpn-selector')
@@ -25224,12 +25227,18 @@ def render(page, host=''):
         else:
             login = (f'<p class="purevpn-login"><a href="{url}#split" class="purevpn-login-button">'
                      '開啟 HTTPS 管理頁登入 PureVPN</a></p>')
+    regions = DIRECTORY / 'regions.html'
+    if regions.is_file():
+        fragment = regions.read_text() + fragment
+        page = page.replace('>AI/CN 分流</button>', '>分流管理</button>')
     return page.replace('<!-- PUREVPN_SELECTOR -->', fragment.replace('<!-- PUREVPN_LOGIN -->', login))
 
 
 def dispatch(handler):
     target = urlsplit(handler.path)
     route = target.path.removeprefix('/api/purevpn/')
+    if route == 'regions' and not target.query:
+        return region_api(handler)
     args = []
     data = None
     if handler.command == 'POST' and route in ('test', 'apply') and not target.query:
@@ -25268,6 +25277,31 @@ def dispatch(handler):
         handler.send_json(result['value'], 202 if handler.command == 'POST' else 200)
     else:
         handler.send_json({'message': result.get('error', '無法處理節點操作。')}, 409)
+
+def region_api(handler):
+    # The host handler already authenticates and enforces manage_settings.
+    origin = getattr(handler, 'management_origin', '')
+    if not origin.startswith('https://'):
+        handler.send_json({'message':'請使用 HTTPS 管理頁'},403)
+        return
+    req={'action':'state'}
+    if handler.command=='POST':
+        if (handler.headers.get_all('Origin')!=[origin] or
+                handler.headers.get_all('X-Dnscomplex-PureVPN')!=['1'] or
+                handler.headers.get_content_type()!='application/json'):
+            handler.send_json({'message':'請由管理頁操作'},403)
+            return
+        req=handler.json_object(handler.read_body(49152))
+    try:
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.settimeout(15)
+            sock.connect('/run/dnscomplex-regions/control')
+            sock.sendall(json.dumps(req,ensure_ascii=False).encode()+b'\n')
+            with sock.makefile('rb') as stream:
+                result=json.loads(stream.readline(4194304))
+        handler.send_json(result,409 if 'error' in result else 200,{'Cache-Control':'no-store'})
+    except (ValueError,OSError):
+        handler.send_json({'message':'分流服務暫時未能回應，請刷新確認狀態'},503)
 DNSCOMPLEX_PUREVPN_PUREVPN_WEB_PY
   chmod_target 0644 /opt/dnscomplex-purevpn-selector/purevpn_web.py
   write_file /usr/local/share/dnscomplex/purevpn/dnscomplex-purevpn.service <<'DNSCOMPLEX_PUREVPN_DNSCOMPLEX_PUREVPN_SERVICE'
@@ -25595,7 +25629,7 @@ DNSCOMPLEX_PUREVPN_RELAY_CADDYFILE
 #!/usr/bin/env node
 'use strict';
 
-const { lstat, mkdir, mkdtemp, rename, rm, writeFile } = require('node:fs/promises');
+const { lstat, readFile, mkdir, mkdtemp, rename, rm, writeFile } = require('node:fs/promises');
 const { dirname, join, resolve } = require('node:path');
 const { parseArgs } = require('node:util');
 
@@ -25615,8 +25649,26 @@ const cancel = /^(?:Cancel|取消)$/i;
 const denied = /City Not Allowed/i;
 const loginNeededExit = 3;
 
+async function availableRegions(page) {
+  const names = await page.locator('h3').evaluateAll(nodes => nodes.filter(node =>
+    /\d+\s*(Locations?|位置|地点|地點)/i.test(node.parentElement.innerText)).map(node => node.textContent.trim()));
+  if (!names.length || names.length > 250 || new Set(names).size !== names.length) throw new Error('Invalid country list');
+  const codes = new Map(Object.entries({'hong kong (sar)':'HK', 'turkey':'TR', 'czech republic':'CZ',
+    'brunei darussalam':'BN', 'british virgin islands':'VG', 'south korea':'KR', 'bosnia and herzegovina':'BA', 'united arab emirates':'AE'}));
+  const display = new Intl.DisplayNames(['en'], {type:'region', fallback:'none'});
+  for (const a of 'ABCDEFGHIJKLMNOPQRSTUVWXYZ') for (const b of 'ABCDEFGHIJKLMNOPQRSTUVWXYZ') {
+    const label = display.of(a+b);
+    if (label) codes.set(label.toLowerCase(), a+b);
+  }
+  return names.map(name => {
+    const region = codes.get(name.toLowerCase());
+    if (!region) throw new Error('Unrecognized provider country: ' + name);
+    return {name, region, profile: regions.find(row => row.region === region)?.profile ?? 'custom'};
+  });
+}
+
 async function listCities(page, name) {
-  const country = page.getByRole('heading', { name, exact: true, level: 3 });
+  const country = page.getByRole('heading', { name, exact: true, level: 3 }).first();
   const countText = await country.locator('..').innerText();
   const count = Number(countText.match(/(\d+)\s*(?:Locations?|位置|地点|地點)/i)?.[1]);
   if (!Number.isSafeInteger(count) || count < 1 || count > 100) {
@@ -25642,7 +25694,7 @@ async function listCities(page, name) {
 }
 
 async function readCity(page, name, city) {
-  const heading = page.getByRole('heading', { name: city, exact: true, level: 3 });
+  const heading = page.getByRole('heading', { name: city, exact: true, level: 3 }).last();
   const dialog = page.getByRole('dialog');
   await heading.locator('../../..').getByRole('button', { name: download }).click();
   await dialog.getByRole('combobox').selectOption({ label: 'IKEV' });
@@ -25668,14 +25720,14 @@ async function readCity(page, name, city) {
   return server;
 }
 
-async function collectToFile(page, outputPath) {
+async function collectToFile(page, outputPath, all = false) {
   await page.getByRole('heading', { name: /^(?:Manual Configuration|手动配置|手動設定)$/i, level: 2 }).waitFor();
   const candidates = [];
   const excluded = [];
-  for (const { profile, region, name, cities } of regions) {
+  for (const { profile, region, name, cities } of all ? await availableRegions(page) : regions) {
     const listed = await listCities(page, name);
     for (const city of cities ?? listed) {
-      const entry = { profile, region, city };
+      const entry = { profile, region, city, ...(all ? {country: name} : {}) };
       if (!listed.includes(city)) {
         excluded.push({ ...entry, reason: 'city-not-listed' });
         continue;
@@ -25707,6 +25759,37 @@ async function collectToFile(page, outputPath) {
   return report;
 }
 
+const authOrigin = 'https://auth.purevpn.com';
+async function signIn(page, directory) {
+  const file = join(directory, 'membership.json');
+  const blocked = join(directory, 'login-required');
+  try {
+    await lstat(blocked);
+    return false;
+  } catch (e) { if (e.code !== 'ENOENT') return false; }
+  let details;
+  try {
+    const info = await lstat(file);
+    if (!info.isFile() || info.uid !== process.getuid() || info.mode & 0o077 || info.size>8192) return false;
+    details = JSON.parse(await readFile(file,'utf8'));
+  } catch { return false; }
+  if (new URL(page.url()).origin !== authOrigin) return false;
+  const form = page.locator('form:has(input[name=loginId]):has(input[name=password])');
+  await form.waitFor({timeout:8000});
+  if (!await form.evaluate((el,origin) => location.origin===origin &&
+          new URL(el.action).origin===origin && el.method.toLowerCase()==='post',authOrigin)) return false;
+  // Leave interactive verification to the operator, without submitting credentials.
+  if (await page.locator('iframe[src*="recaptcha"]:visible,iframe[src*="hcaptcha"]:visible,iframe[src*="challenges.cloudflare.com"]:visible,input[autocomplete="one-time-code"]:visible').count()) return false;
+  // An ambiguous response, MFA or a challenge must never replay the password.
+  await writeFile(blocked,'1',{flag:'wx',mode:0o600});
+  await form.locator('input[name=loginId]').fill(details.email);
+  await form.locator('input[name=password]').fill(details.password);
+  if (new URL(page.url()).origin!==authOrigin) return false;
+  await form.getByRole('button',{name:/^(Login|Log in|登入|登录)$/i}).click({timeout:8000});
+  await page.waitForURL(url => url.origin===portal && url.pathname.startsWith('/v2/dashboard/'),{timeout:25000});
+  return true;
+}
+
 async function main() {
   const { values, positionals } = parseArgs({
     allowPositionals: true,
@@ -25715,6 +25798,7 @@ async function main() {
       profile: { type: 'string' },
       headless: { type: 'boolean' },
       background: { type: 'boolean' },
+      'check-session': { type: 'boolean' },
     },
   });
   const usage = 'Usage: node tools/purevpn_collect.cjs [--profile DIRECTORY] [--headless | --background] OUTPUT.json';
@@ -25723,7 +25807,7 @@ async function main() {
     return;
   }
   const unattended = values.headless || values.background;
-  if (positionals.length !== 1 || (unattended && !values.profile) || (values.headless && values.background)) throw new Error(usage);
+  if ((values['check-session'] && !values.background) || positionals.length !== 1 || (unattended && !values.profile) || (values.headless && values.background)) throw new Error(usage);
   const { chromium } = require('playwright');
   const launch = { headless: Boolean(values.headless) };
   if (process.env.PUREVPN_CHROMIUM_PATH) {
@@ -25747,7 +25831,30 @@ async function main() {
     }
     const page = context.pages()[0] ?? await context.newPage();
     page.setDefaultTimeout(8000);
-    await page.goto(`${portal}${manualPath}`, { waitUntil: 'domcontentloaded' });
+    const state = values.profile && resolve(values.profile)==='/var/lib/dnscomplex-purevpn/browser' && dirname(resolve(values.profile));
+    for (let attempt=0;;attempt++) {
+      try {
+        await page.goto(portal+manualPath,{waitUntil:'domcontentloaded', timeout:20000});
+        break;
+      } catch {
+        if (attempt || !unattended) throw new Error('Portal network unavailable');
+        await new Promise(resolve=>setTimeout(resolve,3000));
+      }
+    }
+    if (state && unattended) {
+      // The portal may redirect to its login provider after DOMContentLoaded.
+      await page.waitForFunction(({authOrigin,portal})=>location.origin===authOrigin ||
+        (location.origin===portal && [...document.querySelectorAll('h2')].some(h=>
+          /^(?:Manual Configuration|手动配置|手動設定)$/i.test(h.textContent.trim()))),
+        {authOrigin,portal},{timeout:12000}).catch(()=>{});
+    }
+    if (state && unattended && new URL(page.url()).origin===authOrigin) {
+      if (!await signIn(page,state).catch(()=>false)) {
+        await writeFile(join(state,'login-required'),'1',{mode:0o600});
+        process.exitCode=loginNeededExit;
+        throw new Error('Manual sign-in or verification required');
+      }
+    }
     if (!unattended) console.error('If the official PureVPN page asks you to sign in or verify, complete it in the browser window.');
     try {
       await page.waitForFunction(({ origin, path }) => {
@@ -25757,16 +25864,22 @@ async function main() {
           /^(?:Manual Configuration|手动配置|手動設定)$/i.test(heading.textContent.trim()));
       }, { origin: portal, path: manualPath }, { timeout: unattended ? 12000 : 300000 });
       if (new URL(page.url()).pathname !== manualPath) {
-        await page.goto(`${portal}${manualPath}`, { waitUntil: 'domcontentloaded' });
+        await page.goto(portal+manualPath,{waitUntil:"domcontentloaded",timeout:20000});
       }
       await page.getByRole('heading', { name: /^(?:Manual Configuration|手动配置|手動設定)$/i, level: 2 }).waitFor();
     } catch {
       if (new URL(page.url()).origin === 'https://auth.purevpn.com') {
+        if (state) await writeFile(join(state,'login-required'),'1',{mode:0o600});
         process.exitCode = loginNeededExit;
       }
       throw new Error('The PureVPN member page is unavailable or requires sign-in. Run the headed command to complete sign-in and verification.');
     }
-    const report = await collectToFile(page, positionals[0]);
+    if (state && new URL(page.url()).origin===portal) {
+      await rm(join(state,'login-required'),{force:true});
+      await writeFile(join(state,'last-session'),new Date().toISOString(),{mode:0o600});
+    }
+    if (values['check-session']) return;
+    const report = await collectToFile(page, positionals[0], true);
     console.log(`Collected ${report.candidates.length} candidates (${report.excluded.length} excluded) to ${positionals[0]}`);
   } finally {
     if (browser) await browser.close();
@@ -25781,7 +25894,7 @@ if (require.main === module) {
   });
 }
 
-module.exports = { collectToFile };
+module.exports = { collectToFile, signIn };
 DNSCOMPLEX_PUREVPN_PUREVPN_COLLECT_CJS
   chmod_target 0644 /usr/local/share/dnscomplex/purevpn/purevpn_collect.cjs
   write_file /usr/local/share/dnscomplex/purevpn/purevpn_server.py <<'DNSCOMPLEX_PUREVPN_PUREVPN_SERVER_PY'
@@ -25811,19 +25924,54 @@ PROFILE = STATE / 'browser'
 CATALOG = STATE / 'candidates.json'
 PANEL = RUN / 'panel.sock'
 WEBSOCKET = RUN / 'ws.sock'
-LOGIN_LIMIT = 8 * 60
-REFRESH_LIMIT = 3 * 60
+LOGIN_LIMIT = 20 * 60
+REFRESH_LIMIT = 15 * 60
 COOKIE = '__Secure-purevpn-view'
 
 PAGE = '''<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PureVPN 節點</title><style>
 body{margin:0;background:#fff;color:#17202a;font:14px system-ui,sans-serif}main{padding:14px}.actions{display:flex;align-items:center;flex-wrap:wrap;gap:8px}button{font:inherit;padding:8px 11px;border-radius:6px;cursor:pointer;border:1px solid #d7dde6;background:#fff;color:#17202a}button.primary{background:#0b5cad;color:#fff;border-color:#0b5cad}a{color:#0b5cad}p{margin:0 0 10px;color:#687385;line-height:1.5}#state{margin:10px 0 0}iframe{display:block;width:100%;height:clamp(350px,58vw,620px);margin-top:12px;border:0;border-radius:6px;background:#132335}[hidden]{display:none!important}
-</style></head><body><main><p>完成 PureVPN 官方登入和人機驗證後，閘道會自動收集節點。</p><div class="actions"><button class="primary" data-action="login">開啟 PureVPN 登入</button><button data-action="refresh">立即更新清單</button><button data-action="stop">停止操作</button><button data-action="forget">清除登入工作階段</button><a href="candidates.json">下載候選 JSON</a></div><p id="state" role="status"></p><iframe id="remote" title="PureVPN 官方登入畫面" hidden></iframe></main><script>
-const labels={idle:'尚未執行',login:'等候 PureVPN 登入或收集完成',refresh:'正在收集節點',done:'收集完成',login_required:'PureVPN 要求重新登入',failed:'收集失敗，保留上一份清單',stopped:'操作已停止',forgotten:'已清除登入工作階段',timeout:'操作逾時，保留上一份清單'};
-const frame=document.getElementById('remote'); const line=document.getElementById('state'); let showViewer=false;
-async function read(){const res=await fetch('status',{cache:'no-store'});if(!res.ok)return;const state=await res.json();line.textContent=(labels[state.status]||state.status)+(state.collected_at ? ' · '+state.count+' 個候選 · '+new Date(state.collected_at).toLocaleString():'');
-if(showViewer&&state.status==='login'&&state.viewer){if(frame.hidden){frame.src='novnc/vnc.html?autoconnect=true&resize=scale&path='+encodeURIComponent('/purevpn/websockify');frame.hidden=false;}}else if(!frame.hidden){frame.hidden=true;frame.removeAttribute('src');}}
-for(const btn of document.querySelectorAll('[data-action]'))btn.onclick=async()=>{const action=btn.dataset.action;if(action==='forget'&&!window.confirm('清除 PureVPN 登入工作階段？'))return;
-const res=await fetch('actions/'+action,{method:'POST',headers:{'X-PureVPN-Action':'1'}});if(!res.ok){line.textContent=res.status===409?'已有操作進行中。':'無法執行操作。';return;}showViewer=action==='login';await read();};
+</style></head><body><main><p>完成 PureVPN 官方登入和人機驗證後，閘道會自動收集節點。</p><form id="member"><label>PureVPN 會員電郵 <input type="email" autocomplete="username" required></label>
+<label>會員密碼 <input type="password" autocomplete="current-password" required></label>
+<button>儲存並啟用自動重新登入</button><button type="button" id="erase">移除帳密</button></form>
+<p id="memberState"></p><div class="actions"><button class="primary" data-action="login">開啟 PureVPN 登入</button><button data-action="check">檢查登入狀態</button><button data-action="refresh">立即更新清單</button><button data-action="stop">停止操作</button><button data-action="forget">清除登入工作階段</button><a href="candidates.json">下載候選 JSON</a></div><p id="state" role="status"></p><div id="connection" hidden><span id="hint" role="alert"></span> <button id="reconnect">重新連接登入畫面</button></div><iframe id="remote" title="PureVPN 官方登入畫面" hidden></iframe></main><script>
+const labels={idle:'尚未執行',login:'正在開啟官方登入，請按畫面完成驗證',collecting:'登入已確認，正在收集節點',check:'正在確認工作階段',checked:'工作階段有效',refresh:'正在收集節點',done:'收集完成',login_required:'PureVPN 要求重新登入',failed:'收集失敗，保留上一份清單',stopped:'操作已停止',forgotten:'已清除登入工作階段',timeout:'操作逾時，保留上一份清單'};
+const frame=document.getElementById('remote'); const line=document.getElementById('state'); const connection=document.getElementById('connection'),hint=document.getElementById('hint');
+let started=0, serial=0;
+function connect(){
+ started=Date.now();hint.textContent='正在連接登入畫面…';
+ frame.src='novnc/vnc.html?autoconnect=true&resize=scale&path='+encodeURIComponent('/purevpn/websockify');
+ frame.hidden=false;
+}
+document.getElementById('reconnect').onclick=connect;
+const member=document.querySelector('#member'), memberState=document.querySelector('#memberState');
+async function saveMember(value){
+ const res=await fetch('actions/member',{method:'POST',headers:{'X-PureVPN-Action':'1','Content-Type':'application/json'},body:JSON.stringify(value)});
+ member.reset();
+ if(!res.ok){alert('無法更新，請確認沒有操作進行中及帳密格式正確。');return}
+ await read();
+}
+member.onsubmit=e=>{e.preventDefault();saveMember({email:member.elements[0].value,password:member.elements[1].value})};
+document.querySelector('#erase').onclick=()=>{if(confirm('移除帳密及登入狀態？'))saveMember({erase:true})};
+async function read(){
+ const id=++serial;
+ let state;
+ try{const res=await fetch('status',{cache:'no-store'});if(!res.ok)throw Error();state=await res.json()}
+ catch{if(id===serial)line.textContent='暫時未能讀取登入狀態，稍後會自動重試。';return}
+ if(id!==serial)return;
+ memberState.textContent=(state.saved?'已啟用定期檢查及自動重新登入':'未儲存會員帳密')+(state.last?' · 上次確認登入 '+new Date(state.last).toLocaleString():'')+(state.required?' · 自動登入已暫停，請開啟登入完成人手驗證':state.failed?' · 未能確認登入，請檢查連線或重新登入':'');
+line.textContent=(labels[state.status]||state.status)+(state.collected_at ? ' · '+state.count+' 個候選 · '+new Date(state.collected_at).toLocaleString():'');
+connection.hidden=!state.authorized;
+if(state.authorized){
+ if(frame.hidden)connect();
+ const connected=frame.contentDocument?.documentElement.classList.contains('noVNC_connected');
+ if(connected)hint.textContent='登入畫面已連接';
+ else if(Date.now()-started>8000)hint.textContent='畫面未能連接，請確認瀏覽器信任閘道 HTTPS 憑證後重連。';
+}else{
+ if(state.viewer)line.textContent='請返回開啟登入的瀏覽器完成驗證。';
+ if(!frame.hidden){frame.hidden=true;frame.removeAttribute('src')}
+}}
+for(const btn of document.querySelectorAll('[data-action]'))btn.onclick=async()=>{const action=btn.dataset.action;if(action==='forget'&&!window.confirm('清除閘道上的 PureVPN 登入工作階段？'))return;
+const res=await fetch('actions/'+action,{method:'POST',headers:{'X-PureVPN-Action':'1'}});if(!res.ok){line.textContent=res.status===409?'已有操作進行中。':'無法執行操作。';return;}await read();};
 new ResizeObserver(()=>parent.postMessage({purevpnPanelHeight:document.querySelector('main').offsetHeight},location.origin)).observe(document.querySelector('main'));
 read();setInterval(read,2000);
 </script></body></html>'''
@@ -25886,10 +26034,10 @@ def drain_browser_children():
     raise RuntimeError('Browser subprocesses did not leave the dedicated service')
 
 
-def collector_command(background):
+def collector_command(background, check=False):
     cmd = ['/usr/bin/node', str(APP / 'purevpn_collect.cjs'), '--profile', str(PROFILE)]
     if background:
-        cmd = virtual_display(cmd + ['--background'])
+        cmd = virtual_display(cmd + ['--background'] + (['--check-session'] if check else []))
     return cmd + [str(CATALOG)]
 
 
@@ -25930,10 +26078,26 @@ class Runner:
     def __init__(self):
         self.lock = threading.RLock()
         self.status = 'idle'
+        self.session_before = None
         self.process = None
         self.token = None
         self.deadline = 0
         self.cancelled = False
+
+    def session_stamp(self):
+        try:
+            return (STATE/'last-session').stat().st_mtime_ns
+        except FileNotFoundError:
+            return None
+
+    def maintain(self):
+        with self.lock:
+            if not (STATE/'membership.json').exists() or (STATE/'login-required').exists():
+                return False
+            stamp = self.session_stamp()
+            if stamp and time.time_ns() - stamp < 4 * 3600 * 10**9:
+                return False
+            return self.start('check')
 
     def start(self, kind):
         with self.lock:
@@ -25943,10 +26107,16 @@ class Runner:
                 WEBSOCKET.unlink(missing_ok=True)
                 command = virtual_display([sys.executable, str(Path(__file__).resolve()), '--console'])
             else:
-                command = collector_command(True)
+                command = collector_command(True, kind == 'check')
+            if kind == 'check' and (STATE/'login-required').exists():
+                self.status = 'login_required'
+                return True
+            self.session_before = self.session_stamp()
             self.cancelled = False
             token = secrets.token_urlsafe(32) if kind == 'login' else None
             limit = LOGIN_LIMIT if kind == 'login' else REFRESH_LIMIT
+            if kind == 'check':
+                limit = 120
             try:
                 job = subprocess.Popen(command, start_new_session=True)
             except OSError:
@@ -25973,6 +26143,16 @@ class Runner:
             # systemd removes the whole cgroup before restarting the listener.
             os._exit(1)
         with self.lock:
+            if not self.cancelled:
+                if final == 'login_required':
+                    (STATE/'login-required').touch(mode=0o600)
+                failure = STATE/'session-failed'
+                if final == 'done' or self.session_stamp() != self.session_before:
+                    failure.unlink(missing_ok=True)
+                elif final in ('failed', 'timeout'):
+                    failure.touch(mode=0o600)
+            if self.status == 'check' and final == 'done':
+                final = 'checked'
             self.status = 'stopped' if self.cancelled else final
             self.process = None
 
@@ -25992,17 +26172,43 @@ class Runner:
                 return False
             if PROFILE.exists():
                 shutil.rmtree(PROFILE)
+            (STATE/'last-session').unlink(missing_ok=True)
+            (STATE/'login-required').touch(mode=0o600)
+            (STATE/'session-failed').unlink(missing_ok=True)
             self.status = 'forgotten'
+            return True
+
+    def membership(self, value):
+        with self.lock:
+            if self.process is not None:
+                return False
+            path = STATE / 'membership.json'
+            if value == {'erase': True}:
+                path.unlink(missing_ok=True)
+                return self.forget()
+            if not isinstance(value,dict) or set(value) != {'email','password'}:
+                return False
+            if not all(isinstance(v,str) and v.isprintable() and 0<len(v)<=1024 for v in value.values()) or '@' not in value['email']:
+                return False
+            with tempfile.NamedTemporaryFile(dir=STATE,delete=False) as f:
+                f.write(json.dumps(value,ensure_ascii=False).encode())
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(f.name,path)
+            (STATE/'login-required').unlink(missing_ok=True)
             return True
 
     def valid_viewer(self, token):
         with self.lock:
-            return bool(self.token and token.isascii() and time.monotonic() < self.deadline and
+            return bool(self.token and self.session_stamp() == self.session_before and token.isascii() and time.monotonic() < self.deadline and
                         WEBSOCKET.is_socket() and hmac.compare_digest(token, self.token))
 
     def snapshot(self):
         with self.lock:
-            result = {'status': self.status, 'viewer': bool(self.token and WEBSOCKET.is_socket()),
+            collecting = self.status == 'login' and self.session_stamp() != self.session_before
+            result = {'status': 'collecting' if collecting else self.status,
+                      'viewer': bool(not collecting and self.token and WEBSOCKET.is_socket()),
+                      'failed': (STATE/'session-failed').exists(),
                       'collected_at': None, 'count': 0}
         try:
             report = json.loads(CATALOG.read_text())
@@ -26010,6 +26216,8 @@ class Runner:
             result['count'] = len(report['candidates'])
         except (OSError, ValueError, KeyError, TypeError):
             pass
+        result.update(saved=(STATE/'membership.json').exists(),required=(STATE/'login-required').exists(),
+                      last=(STATE/'last-session').read_text()[:40] if (STATE/'last-session').exists() else None)
         return result
 
 
@@ -26033,23 +26241,28 @@ class PanelHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def view_token(self):
+        cookies = SimpleCookie()
+        try:
+            cookies.load(self.headers.get('Cookie', ''))
+            token = cookies[COOKIE].value if COOKIE in cookies else ''
+        except CookieError:
+            token = ''
+        return token
+
     def do_GET(self):
         runner = self.server.runner
         if self.path == '/view-authorize':
             if self.headers.get_all('Origin') != [PORTAL]:
                 self.answer(403)
                 return
-            cookies = SimpleCookie()
-            try:
-                cookies.load(self.headers.get('Cookie', ''))
-                token = cookies[COOKIE].value if COOKIE in cookies else ''
-            except CookieError:
-                token = ''
-            self.answer(204 if runner.valid_viewer(token) else 403)
+            self.answer(204 if runner.valid_viewer(self.view_token()) else 403)
         elif self.path == '/':
             self.answer(200, PAGE.encode(), 'text/html; charset=utf-8')
         elif self.path == '/status':
-            self.answer(200, json.dumps(runner.snapshot()).encode())
+            state = runner.snapshot()
+            state['authorized'] = state['viewer'] and runner.valid_viewer(self.view_token())
+            self.answer(200, json.dumps(state).encode())
         elif self.path == '/candidates.json':
             try:
                 body = CATALOG.read_bytes()
@@ -26062,12 +26275,23 @@ class PanelHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         if (self.headers.get_all('Origin') != [PORTAL] or self.headers.get_all('X-PureVPN-Action') != ['1'] or
-                self.headers.get_all('Content-Length', ['0']) != ['0'] or self.headers.get('Transfer-Encoding')):
+                self.headers.get('Transfer-Encoding') or
+                (self.path != '/actions/member' and self.headers.get_all('Content-Length', ['0']) != ['0'])):
             self.answer(403)
             return
         runner = self.server.runner
         try:
-            if self.path in ('/actions/login', '/actions/refresh'):
+            if self.path == '/actions/member':
+                try:
+                    length, = self.headers.get_all('Content-Length', [])
+                    if self.headers.get_content_type() != 'application/json' or not 1 <= int(length) <= 4096:
+                        raise ValueError
+                    data = json.loads(self.rfile.read(int(length)))
+                except (ValueError, RecursionError):
+                    self.answer(400)
+                    return
+                self.answer(204 if runner.membership(data) else 409)
+            elif self.path in ('/actions/login', '/actions/refresh', '/actions/check'):
                 kind = self.path.rsplit('/', 1)[1]
                 if not runner.start(kind):
                     self.answer(409)
@@ -26107,14 +26331,1619 @@ if __name__ == '__main__':
                 due.wait()
                 due.clear()
                 try:
-                    server.runner.start('refresh')
+                    while not server.runner.start('refresh'):
+                        time.sleep(5)
                 except OSError:
                     pass
 
+        def maintenance():
+            # A short check shares the runner and profile with the daily collection.
+            while True:
+                try:
+                    server.runner.maintain()
+                except OSError:
+                    (STATE/'session-failed').touch(mode=0o600)
+                time.sleep(3600)
+
+        threading.Thread(target=maintenance, daemon=True).start()
         threading.Thread(target=scheduled, daemon=True).start()
         server.serve_forever()
 DNSCOMPLEX_PUREVPN_PUREVPN_SERVER_PY
   chmod_target 0644 /usr/local/share/dnscomplex/purevpn/purevpn_server.py
+  write_file /usr/local/share/dnscomplex/regions/daemon.py <<'DNSCOMPLEX_PUREVPN_DAEMON_PY'
+"""Single writer for custom routes. No shell commands accepted from the management UI."""
+
+import asyncio
+import copy
+import datetime
+import fcntl
+import ipaddress
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+from network import (
+    RUN,
+    BASE,
+    SOCKET,
+    PORT,
+    PERSIST,
+    atomic,
+    call,
+    firewall,
+    measure,
+    number,
+    program,
+    stop,
+    remove_tunnel,
+    tunnel,
+    vip,
+)
+from policy import Learning, assignments, domain, match, update
+from resolver import client
+
+CONFIG = BASE / "routes.json"
+CACHE = BASE / "answers.json"
+HISTORY = BASE / "suggestions.json"
+LOG = Path("/opt/AdGuardHome/data/querylog.json")
+DEFAULT = {"mode": "direct", "name": "Default"}
+LOCK = "/run/lock/dnscomplex-maintenance.lock"
+
+
+def read(path, default):
+    return json.loads(path.read_text()) if path.exists() else default
+
+
+def store(path, obj):
+    atomic(path, json.dumps(obj, ensure_ascii=False))
+
+
+def prepare_host():
+    lan = json.loads(call("ip", "-j", "-4", "route", "show", "default"))[0]["dev"]
+    if not re.fullmatch("[a-zA-Z0-9_.-]{1,15}", lan):
+        raise RuntimeError("Unsupported LAN interface")
+    rule = call("ip", "-4", "rule", "show", "pref", "8900")
+    table = call("ip", "-4", "route", "show", "table", "1988", check=False)
+    if (rule and "fwmark 0x4d01 lookup 1988" not in rule) or (
+        table and not table.startswith("local default dev lo ")
+    ):
+        raise RuntimeError("UDP interception priority occupied")
+    if not table:
+        call(
+            "ip", "-4", "route", "add", "local", "default", "dev", "lo", "table", "1988"
+        )
+    if not rule:
+        call(
+            "ip", "-4", "rule", "add", "pref", 8900, "fwmark", "0x4d01", "lookup", 1988
+        )
+    return lan
+
+
+def catalog():
+    from purevpn_select import CATALOG, HOST, read_json
+
+    items = read_json(CATALOG)["candidates"]
+    if len(items) > 512:
+        raise ValueError
+    return [
+        {k: x.get(k, "") for k in ("region", "city", "hostname", "country")}
+        for x in items
+        if HOST.fullmatch(x["hostname"])
+    ]
+
+
+def probe(host):
+    from purevpn_probe import probe as check
+    from purevpn_select import load_config
+
+    if host not in [r["hostname"] for r in catalog()]:
+        raise ValueError
+    cfg = load_config()
+    result = check(
+        host,
+        "cn",
+        [],
+        cfg["AI_IPSEC_USERNAME"],
+        cfg["AI_IPSEC_PASSWORD"],
+        cfg["IPSEC_REMOTE_ID"],
+        budget=60,
+    )
+    if result.get("exit_ip"):
+        result["reason"] = "measured"
+    return {k: result.get(k) for k in ("exit_ip", "country", "latency_ms", "reason")}
+
+
+def maintain(key, p, reset, children):
+    if reset:
+        stop(children)
+        children = []
+        if Path("/sys/class/net/dc-" + key).exists():
+            remove_tunnel(key)
+    if not p or p.get("blocked"):
+        return [], None
+    if p["mode"] == "ipsec":
+        addr = vip(key)
+        if not addr:
+            tunnel(key, p)
+            addr = vip(key)
+        if not addr:
+            return children, None
+        call(
+            "ip",
+            "-4",
+            "route",
+            "replace",
+            "default",
+            "dev",
+            "dc-" + key,
+            "src",
+            addr,
+            "table",
+            6000 + number(key),
+        )
+    if not children or any(c.poll() is not None for c in children):
+        stop(children)
+        children = program(key, p)
+        time.sleep(0.35)
+    if any(c.poll() is not None for c in children):
+        return children, None
+    return children, True
+
+
+def nft(script):
+    call("nft", "-f", "-", data=script)
+
+
+def automatic_ips():
+    result = {}
+    for name in ("ai", "cn"):
+        data = json.loads(
+            call("nft", "-j", "list", "set", "inet", "dnscomplex", name + "4")
+        )
+        for item in data["nftables"]:
+            for record in item.get("set", {}).get("elem", []):
+                ip = record if isinstance(record, str) else record["elem"]["val"]
+                result.setdefault(ip, []).append(name)
+    return result
+
+
+def close_flows(ips):
+    for ip in ips:
+        call("conntrack", "-D", "-d", ip, check=False, timeout=3)
+
+
+class Engine:
+    def __init__(self, lan):
+        self.lan = lan
+        self.cfg = read(CONFIG, {"version": 0, "profiles": {}, "rules": {}})
+        self.records = read(CACHE, {})
+        saved = read(HISTORY, {})
+        self.learning = Learning(saved.get("rows", saved))
+        self.learning.windows = saved.get("windows", [])
+        self.learning.manual = saved.get("manual")
+        self.cursor = saved.get("cursor")
+        self.began = saved.get("began", time.time())
+        self.children = {}
+        self.health = {}
+        self.ready = set()
+        self.lock = asyncio.Lock()
+        self.jobs = {}
+        self.script = None
+        self.test = {}
+        self.pending = set()
+        self.conflicts = {}
+        self.auto = {}
+        self.owners = {}
+
+    def state(self):
+        profiles = {
+            k: {a: b for a, b in p.items() if a not in ("password", "user", "uri")}
+            for k, p in self.cfg["profiles"].items()
+        }
+        try:
+            nodes = catalog()
+        except Exception:
+            nodes = []
+        return dict(
+            version=self.cfg["version"],
+            profiles=profiles,
+            rules=self.cfg["rules"],
+            groups=self.cfg.get("groups", {}),
+            health=self.health,
+            conflicts=self.conflicts,
+            suggestions=self.learning.rows,
+            manual=self.learning.manual,
+            nodes=nodes,
+            test=self.test,
+            owners=self.owners,
+            session_failed=Path("/var/lib/dnscomplex-purevpn/session-failed").is_file(),
+            login_required=Path("/var/lib/dnscomplex-purevpn/login-required").is_file(),
+            saved=Path("/var/lib/dnscomplex-purevpn/membership.json").is_file(),
+        )
+
+    async def publish(self, force=False):
+        owners = assignments(self.cfg, self.records, time.time())
+        if owners and (force or set(owners) - set(self.owners)):
+            self.auto = await asyncio.to_thread(automatic_ips)
+        for ip in owners:
+            owners[ip] = sorted(set(owners[ip]) | set(self.auto.get(ip, [])))
+        script = firewall(self.lan, owners, self.ready)
+        if force or self.script != script:
+            # A full nftables reload or boot starts with closed destinations.
+            saved = firewall(self.lan, owners, set())
+            if not PERSIST.exists() or PERSIST.read_text() != saved:
+                atomic(PERSIST, saved)
+            await asyncio.to_thread(nft, script)
+            self.script = script
+        self.owners = owners
+        self.conflicts = {ip: v for ip, v in owners.items() if len(v) > 1}
+
+    async def record(self, host, key, entries):
+        async with self.lock:
+            if match(self.cfg["rules"], host) != key:
+                raise ValueError
+            now = int(time.time())
+            if host not in self.records and len(self.records) >= 20000:
+                raise ValueError
+            row = dict(self.records.get(host, {}))
+            if all(
+                row.get(ip, 0) > now + ttl - 60 and ip in self.owners
+                for ip, ttl in entries.items()
+            ):
+                return
+            for ip, ttl in entries.items():
+                row[ip] = max(row.get(ip, 0), now + ttl)
+            previous = self.records.get(host, {})
+            self.records[host] = row
+            try:
+                store(CACHE, self.records)
+                await self.publish()
+            except Exception:
+                self.records[host] = previous
+                raise
+
+    def schedule(self, key, reset=False):
+        old = self.jobs.get(key)
+        if old and not old.done():
+            if reset:
+                self.jobs[key] = asyncio.create_task(self.refresh(key, reset, old))
+            return
+        self.jobs[key] = asyncio.create_task(self.refresh(key, reset, None))
+
+    async def refresh(self, key, reset, prior):
+        if prior:
+            await prior
+        p = self.cfg["profiles"].get(key) if key != "default" else DEFAULT
+        reset = reset or key in self.pending
+        try:
+            with open(LOCK, "a") as lock:
+                if reset or (p and p["mode"] == "ipsec"):
+                    for _ in range(120):
+                        try:
+                            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            break
+                        except BlockingIOError:
+                            await asyncio.sleep(0.5)
+                    else:
+                        raise TimeoutError
+                children, active = await asyncio.to_thread(
+                    maintain, key, p, reset, self.children.get(key, [])
+                )
+                self.children[key] = children
+                if asyncio.current_task() == self.jobs.get(key):
+                    self.pending.discard(key)
+            details = {}
+            if active:
+                try:
+                    details = await asyncio.to_thread(measure, key)
+                except Exception:
+                    details = {"country": "?", "at": int(time.time())}
+            if asyncio.current_task() != self.jobs.get(key):
+                return
+            async with self.lock:
+                if active:
+                    self.ready.add(key)
+                else:
+                    self.ready.discard(key)
+                if p:
+                    self.health[key] = dict(
+                        details,
+                        status=(
+                            "blocked"
+                            if p.get("blocked")
+                            else (
+                                "offline"
+                                if not active
+                                else (
+                                    "unverified"
+                                    if details["country"] == "?"
+                                    else (
+                                        "mismatch"
+                                        if key != "default"
+                                        and details["country"] != p["region"]
+                                        else "ok"
+                                    )
+                                )
+                            )
+                        ),
+                    )
+                else:
+                    self.health.pop(key, None)
+                await self.publish()
+        except Exception as e:
+            print(
+                "route check",
+                key,
+                type(e).__name__,
+                getattr(e, "returncode", ""),
+                flush=True,
+            )
+            async with self.lock:
+                self.ready.discard(key)
+                self.health[key] = {"status": "offline"}
+                await self.publish()
+
+    async def test_node(self, host):
+        try:
+            self.test = dict(await asyncio.to_thread(probe, host), host=host)
+        except Exception:
+            self.test = {"host": host, "reason": "failed"}
+
+    async def change(self, req):
+        action = req["action"]
+        if action == "state":
+            return self.state()
+        async with self.lock:
+            if req.get("version") != self.cfg["version"]:
+                return {"error": "設定已變更，請刷新"}
+            key = req.get("id")
+            if action == "test":
+                if self.test.get("pending"):
+                    return {"error": "已有測試進行中"}
+                host = req["host"]
+                self.test = {"host": host, "pending": True}
+                self.testing = asyncio.create_task(self.test_node(host))
+                return {}
+            if action == "check" and key in self.cfg["profiles"]:
+                self.schedule(key)
+                return {}
+            if action == "detect" and key in self.cfg["profiles"]:
+                self.learning.start(
+                    str(ipaddress.ip_address(req["client"])), key, time.time()
+                )
+                self.save_learning()
+                return {}
+            if action in ("clear", "ignore", "stop"):
+                if action == "clear":
+                    self.learning.rows.clear()
+                    self.learning.recent.clear()
+                    self.learning.stop(time.time())
+                    self.learning.windows.clear()
+                    self.began = time.time()
+                if action == "ignore":
+                    self.learning.rows.pop(domain(req["domain"]), None)
+                if action != "ignore":
+                    self.learning.stop(time.time())
+                self.save_learning()
+                return {}
+            cfg = copy.deepcopy(self.cfg)
+            outcome = update(cfg, req)
+            if "confirm" in outcome:
+                return outcome
+            key = outcome["id"]
+            old = self.cfg
+            reset = action in ("profile", "delete", "block")
+            if action == "profile":
+                if self.jobs.get(key) and not self.jobs[key].done():
+                    return {"error": "此分流正在檢查，請稍後再試"}
+                p = cfg["profiles"][key]
+                if p.get("pure") and p["host"] not in [
+                    item["hostname"] for item in catalog()
+                ]:
+                    return {"error": "請從已驗證清單選擇 PureVPN 節點"}
+                if p["mode"] != "ipsec":
+                    await asyncio.to_thread(program, key, p, True)
+            cfg["version"] += 1
+            touched = set()
+            before = self.owners
+            if reset:
+                self.pending.add(key)
+                self.ready.discard(key)
+                self.health[key] = {"status": "checking"}
+            self.cfg = cfg
+            try:
+                await self.publish()
+                store(CONFIG, cfg)
+            except Exception:
+                self.cfg = old
+                await self.publish(True)
+                if reset:
+                    self.schedule(key, True)
+                raise
+            if reset:
+                self.schedule(key, True)
+            if req.get("immediate"):
+                for ip in set(before) | set(self.owners):
+                    previous = before.get(ip, [])
+                    current = self.owners.get(ip, [])
+                    if (
+                        len(previous) <= 1
+                        and len(current) <= 1
+                        and (previous != current or (reset and key in previous))
+                    ):
+                        touched.add(ip)
+                if touched:
+                    await asyncio.to_thread(close_flows, touched)
+            return dict(outcome, version=cfg["version"], closed=len(touched))
+
+    def save_learning(self):
+        store(
+            HISTORY,
+            dict(
+                rows=self.learning.rows,
+                windows=self.learning.windows,
+                manual=self.learning.manual,
+                cursor=self.cursor,
+                began=self.began,
+            ),
+        )
+
+    def observe(self):
+        now = int(time.time())
+        try:
+            with LOG.open("rb") as f:
+                st = os.fstat(f.fileno())
+                if self.cursor is None:
+                    self.cursor = (st.st_ino, st.st_size)
+                pos = (
+                    self.cursor[1]
+                    if self.cursor[0] == st.st_ino and self.cursor[1] <= st.st_size
+                    else 0
+                )
+                f.seek(max(pos, st.st_size - 2097152))
+                while True:
+                    raw = f.readline(131072)
+                    if not raw.endswith(b"\n"):
+                        if len(raw) == 131072:
+                            self.cursor = (st.st_ino, f.tell())
+                            continue
+                        break
+                    self.cursor = (st.st_ino, f.tell())
+                    try:
+                        entry = json.loads(raw)
+                        if entry["QT"] not in ("A", "AAAA"):
+                            continue
+                        stamp = datetime.datetime.fromisoformat(
+                            entry["T"].replace("Z", "+00:00")
+                        ).timestamp()
+                        if max(self.began, now - 3600) <= stamp <= now + 1:
+                            self.learning.observe(
+                                self.cfg["rules"],
+                                str(ipaddress.ip_address(entry["IP"])),
+                                domain(entry["QH"]),
+                                stamp,
+                            )
+                    except (KeyError, ValueError, TypeError, AttributeError):
+                        continue
+        except OSError:
+            pass
+        self.learning.prune(self.cfg["profiles"], self.cfg["rules"], now)
+        if self.learning.manual and self.learning.manual[0] <= now:
+            self.learning.stop(time.time())
+
+    async def loop(self):
+        cycle = 0
+        while True:
+            try:
+                if cycle % 6 == 0:
+                    for key in set(["default", *self.cfg["profiles"]]) | self.pending:
+                        self.schedule(key)
+                async with self.lock:
+                    now = time.time()
+                    for host, ips in list(self.records.items()):
+                        for ip, until in list(ips.items()):
+                            if until < now:
+                                del ips[ip]
+                        if not ips:
+                            del self.records[host]
+                    if cycle % 3 == 0:
+                        await self.publish(True)
+                self.observe()
+                if cycle % 6 == 0:
+                    self.save_learning()
+            except Exception as e:
+                print("maintenance", type(e).__name__, flush=True)
+            cycle += 1
+            await asyncio.sleep(5)
+
+    async def request(self, r, w):
+        try:
+            req = json.loads(await asyncio.wait_for(r.readline(), 5))
+            response = await self.change(req)
+        except Exception as e:
+            print("management", type(e).__name__, flush=True)
+            response = {"error": "操作失敗，請核對設定、節點及規則"}
+        w.write(json.dumps(response, ensure_ascii=False).encode() + b"\n")
+        await w.drain()
+        w.close()
+
+
+async def main():
+    os.umask(0o077)
+    engine = Engine(prepare_host())
+    SOCKET.unlink(missing_ok=True)
+    async with await asyncio.start_server(
+        lambda r, w: client(r, w, engine), "127.0.0.1", PORT
+    ), await asyncio.start_unix_server(engine.request, SOCKET):
+        await engine.publish(True)
+        await engine.loop()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+DNSCOMPLEX_PUREVPN_DAEMON_PY
+  chmod_target 0644 /usr/local/share/dnscomplex/regions/daemon.py
+  write_file /usr/local/share/dnscomplex/regions/network.py <<'DNSCOMPLEX_PUREVPN_NETWORK_PY'
+"""Linux-only per-route tunnels and transparent listeners, separate from the AI/CN units."""
+
+import ipaddress
+import json
+import os
+import re
+import socket
+import struct
+import subprocess as sp
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+sys.path[:0] = ["/opt/dnscomplex-purevpn-selector", "/usr/local/lib/dnscomplex-xray"]
+RUN = Path("/run/dnscomplex-regions")
+BASE = Path("/var/lib/dnscomplex-regions")
+PERSIST = Path("/etc/nftables.d/regions.nft")
+SOCKET = RUN / "control"
+PORT = 19053
+
+
+def atomic(path, data):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        f.write(data.encode())
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(f.name, path)
+    fd = os.open(path.parent, os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def call(*args, check=True, timeout=10, data=None):
+    return sp.run(
+        list(map(str, args)),
+        input=data,
+        text=True,
+        capture_output=True,
+        check=check,
+        timeout=timeout,
+    ).stdout
+
+
+def vici(cmd, fields):
+    from purevpn_apply import vici_fields
+
+    msg = bytes([0, len(cmd)]) + cmd.encode() + b"".join(vici_fields(fields))
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(6)
+        sock.connect("/run/charon.vici")
+        sock.sendall(struct.pack("!I", len(msg)) + msg)
+        with sock.makefile("rb") as f:
+            (size,) = struct.unpack("!I", f.read(4))
+            if size > 65536 or not f.read(size).startswith(b"\1\3\7success\0\3yes"):
+                raise RuntimeError("VICI rejected operation")
+
+
+def number(key):
+    return 0 if key == "default" else int(key[1:])
+
+
+def connection(key, p):
+    from purevpn_select import load_config
+
+    if p["pure"]:
+        cfg = load_config()
+        user, password = cfg["AI_IPSEC_USERNAME"], cfg["AI_IPSEC_PASSWORD"]
+    else:
+        user, password = p["user"], p["password"]
+    # Don't let charon select sing-box's TUN address for the IKE underlay.
+    peer = socket.getaddrinfo(p["host"], 500, socket.AF_INET, socket.SOCK_DGRAM)[0][4][0]
+    route = json.loads(call("ip", "-j", "-4", "route", "get", peer))[0]
+    ident = "dc-" + key
+    n = str(6000 + number(key))
+    return {"id": ident, "type": "EAP", "data": password, "owners": [user]}, {
+        ident: {
+            "version": "2",
+            "local_addrs": [str(ipaddress.IPv4Address(route["prefsrc"]))],
+            "remote_addrs": [peer],
+            "vips": ["0.0.0.0"],
+            "unique": "never",
+            "proposals": ["aes256-sha256-modp2048", "aes128-sha256-modp2048"],
+            "dpd_delay": "20s",
+            "local": {"auth": "eap-mschapv2", "eap_id": user},
+            "remote": {"auth": "pubkey", "id": p["remote"]},
+            "children": {
+                ident: {
+                    "local_ts": ["0.0.0.0/0"],
+                    "remote_ts": ["0.0.0.0/0"],
+                    "if_id_in": n,
+                    "if_id_out": n,
+                    "esp_proposals": ["aes256-sha256", "aes128-sha256"],
+                    "dpd_action": "clear",
+                }
+            },
+        }
+    }
+
+
+def tunnel(key, p):
+    name = "dc-" + key
+    n = 6000 + number(key)
+    if not Path("/sys/class/net", name).exists():
+        call("ip", "link", "add", name, "type", "xfrm", "if_id", n)
+    call("ip", "link", "set", name, "mtu", 1380, "up")
+    rules = call("ip", "-4", "rule")
+    for pref, tail in [
+        (14000 + 2 * number(key), ["lookup", n]),
+        (14001 + 2 * number(key), ["unreachable"]),
+    ]:
+        existing = next(
+            (l for l in rules.splitlines() if l.startswith(str(pref) + ":")), None
+        )
+        if existing is None:
+            call("ip", "-4", "rule", "add", "pref", pref, "oif", name, *tail)
+        elif (
+            "oif " + name + " " not in existing
+            or " ".join(map(str, tail)) not in existing
+        ):
+            raise RuntimeError("routing priority occupied")
+    secret, conn = connection(key, p)
+    if not p["pure"]:
+        vici("load-shared", secret)
+    vici("load-conn", conn)
+    call(
+        "swanctl",
+        "--initiate",
+        "--child",
+        name,
+        "--timeout",
+        "12",
+        timeout=16,
+        check=False,
+    )
+
+
+def vip(key):
+    name = "dc-" + key
+    info = call("swanctl", "--list-sas", "--ike", name, timeout=4)
+    for section in re.split(r"(?m)(?=^\S+: #)", info):
+        if (
+            not section.startswith(name + ":")
+            or "ESTABLISHED" not in section
+            or "INSTALLED" not in section
+        ):
+            continue
+        found = re.search(r"(?m)^\s+local .*?\[((?:\d{1,3}\.){3}\d{1,3})\]", section)
+        if found:
+            return str(ipaddress.IPv4Address(found[1]))
+
+
+def remove_tunnel(key):
+    name = "dc-" + key
+    for op in ("unload-conn", "unload-shared"):
+        try:
+            vici(op, {"name" if op == "unload-conn" else "id": name})
+        except (RuntimeError, OSError):
+            pass
+    call("swanctl", "--terminate", "--ike", name, "--timeout", "4", check=False)
+    for pref in (14000 + 2 * number(key), 14001 + 2 * number(key)):
+        call("ip", "-4", "rule", "del", "pref", pref, "oif", name, check=False)
+    call("ip", "link", "del", name, check=False)
+
+
+def proxy(key, p):
+    n = number(key)
+    xr = None
+    if p["mode"] == "xray":
+        import render
+
+        outbound = render.parse_uri(p["uri"], "node")
+        xr = {
+            "log": {"loglevel": "error"},
+            "inbounds": [
+                {
+                    "listen": "127.0.0.1",
+                    "port": 24000 + n,
+                    "protocol": "socks",
+                    "settings": {"auth": "noauth", "udp": True},
+                }
+            ],
+            "outbounds": [outbound],
+        }
+        out = {"type": "socks", "server": "127.0.0.1", "server_port": 24000 + n}
+    elif p["mode"] == "socks":
+        address = socket.getaddrinfo(
+            p["host"], p["port"], socket.AF_INET, socket.SOCK_STREAM
+        )[0][4][0]
+        out = {"type": "socks", "server": address, "server_port": p["port"]}
+        if p["user"]:
+            out.update(username=p["user"], password=p["password"])
+    else:
+        out = {"type": "direct"}
+        if key != "default":
+            out["bind_interface"] = "dc-" + key
+    # SO_MARK is private until the NAT exemption, then use sing-box's documented
+    # bypass mark. ct mark 0x2024 on LAN is required by its existing prerouting chain.
+    out["routing_mark"] = 0x4D03
+    if xr:
+        outbound.setdefault("streamSettings", {}).setdefault("sockopt", {})[
+            "mark"
+        ] = 0x4D03
+    out["tag"] = "only"
+    config = {
+        "log": {"level": "error"},
+        "inbounds": [
+            {
+                "type": "redirect",
+                "tag": "tcp",
+                "listen": "0.0.0.0",
+                "listen_port": 20000 + n,
+            },
+            {
+                "type": "tproxy",
+                "tag": "udp",
+                "listen": "0.0.0.0",
+                "listen_port": 21000 + n,
+                "network": "udp",
+            },
+            {
+                "type": "socks",
+                "tag": "check",
+                "listen": "127.0.0.1",
+                "listen_port": 22000 + n,
+            },
+        ],
+        "outbounds": [out],
+        "route": {"final": "only"},
+    }
+    return xr, config
+
+
+def program(key, p, check_only=False):
+    processes = []
+    try:
+        for name, doc in zip(("xray", "sing-box"), proxy(key, p)):
+            if not doc:
+                continue
+            path = RUN / (key + "-" + name + ".json")
+            atomic(path, json.dumps(doc))
+            args = (
+                ["/usr/local/bin/xray", "run", "-c", path]
+                if name == "xray"
+                else ["/usr/bin/sing-box", "run", "-c", path]
+            )
+            if check_only:
+                if name == "xray":
+                    args.insert(2, "-test")
+                else:
+                    args[1] = "check"
+                call(*args)
+            else:
+                processes.append(sp.Popen(args, stdout=sp.DEVNULL, stderr=sp.DEVNULL))
+        return processes
+    except Exception:
+        stop(processes)
+        raise
+
+
+def stop(children):
+    for proc in children:
+        proc.terminate()
+    for proc in children:
+        try:
+            proc.wait(3)
+        except sp.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+def measure(key):
+    started = time.monotonic()
+    data = call(
+        "curl",
+        "-q",
+        "-4",
+        "-fsS",
+        "--max-time",
+        "8",
+        "--max-filesize",
+        "16384",
+        "--socks5",
+        "127.0.0.1:" + str(22000 + number(key)),
+        "https://www.cloudflare.com/cdn-cgi/trace",
+    )
+    values = dict(l.split("=", 1) for l in data.splitlines() if "=" in l)
+    return dict(
+        ip=str(ipaddress.IPv4Address(values["ip"])),
+        country=values.get("loc", "?"),
+        ms=round((time.monotonic() - started) * 1000),
+        at=int(time.time()),
+    )
+
+
+def firewall(lan, owners, ready):
+    # Dedicated table. NAT only for TCP, TPROXY preserves UDP destination.
+    lines = [
+        "table inet dc_regions",
+        "delete table inet dc_regions",
+        "table inet dc_regions {",
+    ]
+    groups = {}
+    for ip, keys in owners.items():
+        key = keys[0] if len(keys) == 1 and keys[0] in ready else "blocked"
+        groups.setdefault(key, []).append(str(ipaddress.IPv4Address(ip)))
+    for key, ips in groups.items():
+        lines.append(
+            " set "
+            + key
+            + " { type ipv4_addr; elements = { "
+            + ", ".join(ips)
+            + " }; }"
+        )
+    lines += [
+        " chain pre { type filter hook prerouting priority -115; policy accept;",
+        '  iifname != "' + lan + '" return',
+        "  fib daddr type local return",
+    ]
+    for key in groups:
+        cond = "  ip daddr @" + key
+        if key == "blocked":
+            lines.append(cond + " counter drop")
+        else:
+            lines += [
+                cond + " meta l4proto != { tcp, udp } drop",
+                cond + " meta l4proto tcp ct mark set 0x2024",
+                cond
+                + " meta l4proto udp ct mark set 0x2024 meta mark set 0x4d01 tproxy ip to 127.0.0.1:"
+                + str(21000 + number(key))
+                + " counter accept",
+                cond + " meta l4proto udp drop",
+            ]
+    lines += [
+        " }",
+        " chain inbound_tcp { type nat hook prerouting priority -105; policy accept;",
+        '  iifname != "' + lan + '" return',
+    ]
+    for key in groups:
+        if key != "blocked":
+            lines.append(
+                "  ip daddr @"
+                + key
+                + " meta l4proto tcp counter redirect to :"
+                + str(20000 + number(key))
+            )
+    lines += [
+        " }",
+        " chain output { type nat hook output priority -155; policy accept;",
+        "  ip daddr 127.0.0.1 tcp dport 1053 meta mark != 0x4d02 redirect to :19053",
+        "  meta mark { 0x4d03, 0x2024 } return",
+    ]
+    for key in groups:
+        if key != "blocked":
+            lines.append(
+                "  ip daddr @"
+                + key
+                + " meta l4proto tcp counter redirect to :"
+                + str(20000 + number(key))
+            )
+    lines += [
+        " }",
+        " chain protect { type filter hook output priority -156; policy accept;",
+        "  udp dport { 500, 4500 } return",
+        "  meta mark { 0x4d03, 0x2024 } return",
+    ]
+    for key in groups:
+        lines.append(
+            "  ip daddr @"
+            + key
+            + (" drop" if key == "blocked" else " meta l4proto != tcp drop")
+        )
+    lines += [
+        " }",
+        " chain bypass { type route hook output priority -151; policy accept; meta mark 0x4d03 meta mark set 0x2024; }",
+        " chain forward { type filter hook forward priority -5; policy accept;",
+    ]
+    for key in groups:
+        lines.append('  iifname "' + lan + '" ip daddr @' + key + " counter drop")
+    lines += [
+        " }",
+        " chain input { type filter hook input priority -5; policy accept;",
+        "  ct status dnat return",
+        '  iifname != "lo" tcp dport 20000-20999 ct state new drop',
+        '  iifname != "lo" udp dport 21000-21999 ct state new meta mark != 0x4d01 drop',
+        " }",
+        "}",
+    ]
+    return "\n".join(lines) + "\n"
+DNSCOMPLEX_PUREVPN_NETWORK_PY
+  chmod_target 0644 /usr/local/share/dnscomplex/regions/network.py
+  write_file /usr/local/share/dnscomplex/regions/policy.py <<'DNSCOMPLEX_PUREVPN_POLICY_PY'
+"""Region rules and DNS observations. Only IPv4 records from a trusted resolver enter nft."""
+
+import ipaddress
+import re
+import time
+from collections import defaultdict
+
+LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+ID = re.compile(r"r[1-9][0-9]{0,2}")
+
+
+def domain(s):
+    s = s.strip().lower().rstrip(".").encode("idna").decode()
+    if (
+        len(s) > 253
+        or "." not in s
+        or s.split(".")[-1].isdigit()
+        or not all(LABEL.fullmatch(x) for x in s.split("."))
+    ):
+        raise ValueError("請輸入完整域名，無需網址路徑")
+    return s
+
+
+def match(rules, host):
+    while host:
+        if host in rules:
+            return rules[host]
+        host = host.partition(".")[2]
+    return None
+
+
+def assignments(cfg, records, now):
+    ips = defaultdict(set)
+    for host, entries in records.items():
+        route = match(cfg["rules"], host)
+        if route:
+            for ip, until in entries.items():
+                if until > now:
+                    ips[str(ipaddress.IPv4Address(ip))].add(route)
+    return {ip: sorted(routes) for ip, routes in ips.items()}
+
+
+def update(config, req):
+    profiles, rules = config["profiles"], config["rules"]
+    action = req["action"]
+    key = req.get("id")
+    if action == "profile":
+        if not key:
+            key = next(
+                ("r" + str(i) for i in range(1, 1000) if "r" + str(i) not in profiles),
+                None,
+            )
+            if not key:
+                raise ValueError("分流數量達上限")
+        elif key not in profiles:
+            raise ValueError("分流不存在")
+        name, region, mode = req["name"].strip(), req["region"].upper(), req["mode"]
+        if (
+            not name.isprintable()
+            or not 1 <= len(name) <= 40
+            or name.lower() in ("ai", "cn", "default")
+            or any(
+                p["name"].casefold() == name.casefold()
+                for k, p in profiles.items()
+                if k != key
+            )
+        ):
+            raise ValueError("名稱重複或無效")
+        if not re.fullmatch("[A-Z]{2}", region) or mode not in (
+            "ipsec",
+            "socks",
+            "xray",
+        ):
+            raise ValueError("請檢查地區及出口類型")
+        old = profiles.get(key, {})
+        p = dict(name=name, region=region, mode=mode, blocked=old.get("blocked", False))
+        if mode != "xray":
+            host = req["host"].strip()
+            try:
+                address = ipaddress.IPv4Address(host)
+                if (
+                    address.is_unspecified
+                    or address.is_multicast
+                    or address.is_link_local
+                ):
+                    raise ValueError
+                p["host"] = str(address)
+            except ValueError:
+                p["host"] = domain(host)
+            if mode == "socks":
+                p["port"] = int(req["port"])
+                if not 1 <= p["port"] <= 65535:
+                    raise ValueError("連接埠無效")
+            else:
+                p["remote"] = domain(req.get("remote") or "pointtoserver.com")
+                p["pure"] = req.get("pure") is True
+                if p["pure"] and (
+                    not re.fullmatch(
+                        r"[a-z0-9-]+\.(ptoserver|pointtoserver|dnsdialer)\.com",
+                        p["host"],
+                    )
+                    or p["remote"] != "pointtoserver.com"
+                ):
+                    raise ValueError("PureVPN 伺服器或驗證名稱錯誤")
+        for field in (
+            ["uri"] if mode == "xray" else [] if p.get("pure") else ["user", "password"]
+        ):
+            value = req.get(field) or (
+                old.get(field, "")
+                if old.get("mode") == mode and old.get("host") == p.get("host")
+                else ""
+            )
+            if len(value) > 8192 or (value and not value.isprintable()):
+                raise ValueError("連線資料格式無效")
+            p[field] = value
+        if mode == "xray" and not p["uri"].startswith(
+            ("vmess://", "vless://", "ss://", "trojan://")
+        ):
+            raise ValueError("請提供支援的 Xray URI")
+        if (
+            not p.get("pure")
+            and mode != "xray"
+            and (
+                bool(p["user"]) != bool(p["password"])
+                or (mode == "ipsec" and not p["user"])
+            )
+        ):
+            raise ValueError("請填妥連線帳密")
+        profiles[key] = p
+    elif action in ("rules", "group"):
+        groups = config.get("groups", {})
+        original = req.get("original") if action == "group" else None
+        if original is not None and original not in groups:
+            raise ValueError("群組不存在，請刷新")
+        if action == "group":
+            title = req["group"].strip()
+            if not title or not title.isprintable() or len(title) > 40:
+                raise ValueError("請輸入 1 至 40 字的群組名稱")
+            if title != original and title in groups:
+                raise ValueError("已有同名群組，請使用編輯")
+
+        if key not in profiles and key != "default":
+            raise ValueError("目標不存在")
+        names = set(map(domain, req["domains"]))
+        if not 1 <= len(names) <= 500:
+            raise ValueError("每次最多 500 個域名")
+        for name, members in groups.items():
+            if name != original and names.intersection(members):
+                raise ValueError(f"域名已屬於「{name}」，請編輯該群組")
+        changed = {d: rules[d] for d in names if d in rules and rules[d] != key}
+        if changed and req.get("transfer") != changed:
+            return {"confirm": changed}
+        if action == "group":
+            if original is not None:
+                for d in set(groups.pop(original)) - names:
+                    del rules[d]
+            config.setdefault("groups", {})[title] = sorted(names)
+        rules.update(dict.fromkeys(sorted(names), key))
+    elif action == "remove_group":
+        for d in config["groups"].pop(req["group"]):
+            del rules[d]
+    elif action == "remove":
+        host = domain(req["domain"])
+        if any(host in members for members in config.get("groups", {}).values()):
+            raise ValueError("請從群組編輯或移除域名")
+        del rules[host]
+    elif key in profiles and action == "block" and type(req.get("blocked")) is bool:
+        profiles[key]["blocked"] = req["blocked"]
+    elif key in profiles and action == "delete":
+        if key in rules.values():
+            raise ValueError("請先移除或轉移所有域名")
+        del profiles[key]
+    else:
+        raise ValueError("操作無效")
+    return {"id": key}
+
+
+class Learning:
+    def __init__(self, rows):
+        self.rows = rows
+        self.recent = {}
+        self.manual = None
+        self.windows = []
+
+    def start(self, client, key, now):
+        self.stop(now)
+        self.manual = (now + 180, client, key)
+        self.windows.append([now, now + 180, client, key])
+
+    def stop(self, now):
+        if self.manual:
+            self.windows[-1][1] = min(now, self.windows[-1][1])
+        self.manual = None
+
+    def observe(self, rules, client, host, now):
+        target = match(rules, host)
+        if target:
+            self.recent[client] = (now, target, host)
+            return
+        # AdGuard writes batches. Match by DNS timestamp even after a session stops.
+        target = next(
+            (
+                key
+                for start, end, ip, key in reversed(self.windows)
+                if ip == client and start <= now < end
+            ),
+            None,
+        )
+        source = None
+        if (
+            client in self.recent
+            and 0 <= now - self.recent[client][0] <= 20
+        ):
+            _, prior, origin = self.recent[client]
+            if not target or prior == target:
+                source = origin
+            target = target or prior
+        if (
+            not target
+            or target == "default"
+            or len(self.rows) >= 5000
+            and host not in self.rows
+        ):
+            return
+        rec = self.rows.setdefault(host, {}).setdefault(target, {"count": 0})
+        if now >= rec.get("last", 0):
+            rec.update(last=now, source=source)
+        rec["count"] += 1
+
+    def prune(self, profiles, rules, now):
+        self.windows = [w for w in self.windows if now - w[1] < 3600]
+        self.recent = {k: v for k, v in self.recent.items() if now - v[0] < 3600}
+        for host, items in list(self.rows.items()):
+            for key, info in list(items.items()):
+                if (
+                    key not in profiles
+                    or now - info["last"] >= 14 * 86400
+                    or match(rules, host)
+                ):
+                    del items[key]
+            if not items:
+                del self.rows[host]
+DNSCOMPLEX_PUREVPN_POLICY_PY
+  chmod_target 0644 /usr/local/share/dnscomplex/regions/policy.py
+  write_file /usr/local/share/dnscomplex/regions/resolver.py <<'DNSCOMPLEX_PUREVPN_RESOLVER_PY'
+"""DNS-over-TCP intermediate hop between AdGuard Home and sing-box."""
+
+import asyncio
+import ipaddress
+import socket
+import struct
+import time
+
+import dns.asyncquery
+import dns.message
+import dns.rdatatype as rt
+import dns.rcode
+import dns.flags
+
+from policy import match
+
+
+def classify(query, rules):
+    if len(query.question) != 1:
+        raise ValueError("invalid question")
+    question = query.question[0]
+    host = question.name.to_text(omit_final_dot=True).lower()
+    return host, match(rules, host), question.rdtype
+
+
+def public_answers(response):
+    allowed = {response.question[0].name}
+    for _ in range(16):
+        targets = {
+            r.target
+            for rr in response.answer
+            if rr.rdtype == rt.CNAME and rr.name in allowed
+            for r in rr
+        }
+        if targets <= allowed:
+            break
+        allowed.update(targets)
+    result = {}
+    for rr in response.answer:
+        if rr.rdtype == rt.A and rr.name in allowed:
+            for rec in rr:
+                ip = ipaddress.IPv4Address(rec.address)
+                if not ip.is_global or ip.is_multicast:
+                    raise ValueError("private answer refused")
+                result[str(ip)] = max(300, rr.ttl + 120)
+    return result
+
+
+async def read_frame(reader):
+    (size,) = struct.unpack("!H", await reader.readexactly(2))
+    if size < 12:
+        raise ValueError("short DNS packet")
+    return await reader.readexactly(size)
+
+
+async def forward(wire):
+    sock = socket.socket()
+    sock.setblocking(False)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, 0x4D02)
+        await asyncio.get_running_loop().sock_connect(sock, ("127.0.0.1", 1053))
+        reader, writer = await asyncio.open_connection(sock=sock)
+        try:
+            writer.write(struct.pack("!H", len(wire)) + wire)
+            await writer.drain()
+            return await read_frame(reader)
+        finally:
+            writer.close()
+    finally:
+        sock.close()
+
+
+async def answer(wire, engine):
+    q = dns.message.from_wire(wire)
+    basic = dns.message.make_response(q)
+    basic.flags |= dns.flags.RA
+    try:
+        host, key, kind = classify(q, engine.cfg["rules"])
+        if key is None:
+            return await forward(wire)
+        if kind != rt.A:
+            return basic.to_wire()
+        resp = await dns.asyncquery.udp(q, "127.0.0.1", port=6053, timeout=5)
+        if resp.flags & dns.flags.TC:
+            raise ValueError("truncated upstream")
+        entries = public_answers(resp)
+        if entries:
+            await engine.record(host, key, entries)
+        resp.additional.clear()
+        resp.answer[:] = [r for r in resp.answer if r.rdtype in (rt.A, rt.CNAME)]
+        return resp.to_wire()
+    except Exception:
+        basic.set_rcode(dns.rcode.SERVFAIL)
+        return basic.to_wire()
+
+
+async def client(reader, writer, engine):
+    try:
+        for _ in range(512):
+            wire = await asyncio.wait_for(read_frame(reader), 35)
+            data = await asyncio.wait_for(answer(wire, engine), 9)
+            writer.write(struct.pack("!H", len(data)) + data)
+            await writer.drain()
+    except (EOFError, ValueError, TimeoutError, OSError, dns.exception.DNSException):
+        pass
+    finally:
+        writer.close()
+DNSCOMPLEX_PUREVPN_RESOLVER_PY
+  chmod_target 0644 /usr/local/share/dnscomplex/regions/resolver.py
+  write_file /usr/local/share/dnscomplex/regions/regions.html <<'DNSCOMPLEX_PUREVPN_REGIONS_HTML'
+<section id="regions">
+<style>
+#regions{margin:16px 0}#regions .region-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,210px),1fr));gap:12px;margin:12px 0}
+#regions label{display:grid;gap:5px;font-size:14px}#regions input:not([type=checkbox]),#regions select,#regions textarea{box-sizing:border-box;min-width:0;width:100%;padding:9px}
+#regions [hidden]{display:none!important}#regions .region-line{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:10px 0;border-bottom:1px solid var(--line,#ddd)}#regions .region-line span{flex:1 1 220px;overflow-wrap:anywhere}
+#regions details{padding:12px 0}#regions summary{cursor:pointer;font-weight:650}#regions .problem{color:#ac5200}#regions button{white-space:nowrap}#regions #rRules span,#regions #rMessage{white-space:pre-line}
+</style>
+<div class="section-head"><h2>自訂地區分流</h2><div class="row"><button id="rReload">刷新</button><button id="rNew">＋ 新增分流</button></div></div>
+<p class="muted">AI、CN 沿用原有設定。未指定的網站維持 Default。地區不符時仍會使用指定連線，按「禁止」可停止通行。</p>
+<p role="status" id="rMessage"></p><div id="rAlerts" class="problem"></div><div id="rRows"></div>
+<form hidden id="rEditor">
+<div class="region-grid">
+<label>名稱<input name="title" required maxlength="40"></label>
+<label>預期地區代碼<input name="region" required pattern="[a-zA-Z]{2}" placeholder="HK"></label>
+<label>連線方式<select name="mode"><option value="pure">PureVPN · IPsec</option><option value="ipsec">手動 IPsec · IKEv2 EAP</option><option value="socks">SOCKS5</option><option value="xray">Xray</option></select></label>
+</div>
+<div id="rPure"><div class="region-grid"><label>搜尋國家、城市或代碼<input id="rSearch" placeholder="香港、Taipei、JP"></label><label>可用節點<select id="rNodes"></select></label></div>
+<button type="button" id="rTest">測試所選節點</button> <span id="rResult"></span>
+<p class="muted">使用已設定的 PureVPN 連線帳密。會員登入與自動同步可在下方「PureVPN 登入與清單管理」設定。</p></div>
+<div class="region-grid">
+<label data-modes="socks ipsec">伺服器<input name="host"></label><label data-modes="socks">端口<input name="port" type="number" min="1" max="65535" value="1080"></label>
+<label data-modes="ipsec">伺服器憑證名稱<input name="remote" placeholder="pointtoserver.com"></label>
+<label data-modes="socks ipsec">帳號<input name="user" autocomplete="off"></label>
+<label data-modes="socks ipsec">密碼<input type="password" name="password" autocomplete="new-password"></label>
+<label data-modes="xray">Xray URI<input type="password" name="uri" placeholder="vless://、vmess://、ss://、trojan://" autocomplete="off"></label></div>
+<p class="muted">編輯同一伺服器時，帳密留空可保留原值。</p>
+<button type="submit">儲存分流</button> <button type="button" id="rCancel">取消</button></form>
+<h3>指定網站</h3><div class="region-grid"><label>出口<select id="rTarget"></select></label>
+<label>網站群組名稱（留空為獨立規則）<input id="rGroup" maxlength="40" placeholder="例如 影片網站"></label>
+<label>域名，每行一個，包含子網域<textarea id="rDomains" rows="2" placeholder="example.com"></textarea></label></div>
+<button id="rAdd">加入規則</button> <button id="rCancelGroup" hidden>取消編輯</button> <input type="checkbox" id="rNow" checked> 立即生效，關閉能識別的舊連線
+<div id="rRules"></div>
+<details><summary>相關域名偵測與建議</summary>
+<p>先選擇上方出口，輸入裝置 IP，再於三分鐘內開啟網站。背景分析只使用本機 DNS 紀錄，保留 14 日。AdGuard 批次寫入紀錄，建議可能稍後才出現。其他應用程式也可能產生查詢，請核對後加入。</p>
+<div class="region-line"><input id="rClient" placeholder="裝置 IP"><button id="rDetect">開始偵測</button><button id="rStop">停止</button><button id="rClear">清除紀錄</button></div>
+<h4>核對網站請求</h4>
+<p>選擇上方出口。可在瀏覽器開發者工具「網絡」清空紀錄，重載單一網站、登入或播放，匯出已清理的 HAR 檔。只在本頁讀取域名，不上傳檔案。請勿分享檔案。共用服務加入後會影響其他網站。</p>
+<label>匯入網絡紀錄（上限 20 MB）<input type="file" id="rHar" accept=".har,.json"></label>
+<div id="rEvidence"></div>
+<h4>本機 DNS 建議</h4>
+<label>篩選候選或來源域名<input id="rFilter" type="search" placeholder="例如 watch.video.example"></label>
+<p>來源代表同一裝置最近查詢的分流網站，未必有直接關係。按「待加入」可逐個放入上方清單，核對後按「加入規則」。</p>
+<div id="rLearning"></div></details>
+</section>
+<script>
+(()=>{
+const root=document.getElementById('regions'), el=id=>root.querySelector('#r'+id), form=el('Editor'), f=form.elements;
+let state, editing=null, busy=false;
+const banner=document.createElement('div');
+banner.className='help-card';banner.setAttribute('role','alert');banner.hidden=true;
+(document.getElementById('overview')||root).prepend(banner);
+let evidence=new Map(),groupEdit=null;
+function resetGroup(){
+ groupEdit=null;el('Domains').value='';el('Group').value='';
+ el('CancelGroup').hidden=true;el('Add').textContent='加入規則';
+}
+function editGroup(name){
+ if((el('Domains').value||el('Group').value)&&!confirm('取代上方待加入清單？'))return;
+ const members=state.groups[name];
+ groupEdit={name,version:state.version,members};
+ el('Target').value=state.rules[members[0]];el('Group').value=name;
+ el('Domains').value=members.join('\n');el('CancelGroup').hidden=false;
+ el('Add').textContent='儲存群組';showEvidence();el('Group').focus()
+}
+el('CancelGroup').onclick=resetGroup;
+function stage(d,id){
+ const target=el('Target'),box=el('Domains'),names=box.value.split(/[\s,，]+/).filter(Boolean);
+ if(names.length&&target.value!==id){alert('上方清單已有另一出口的域名，請先處理。');return}
+ target.value=id;
+ box.value=[...new Set([...names,d])].join('\n');
+ message('待加入 '+label(id)+' · '+box.value.split('\n').length+' 個域名，核對後請按「加入規則」。');
+}
+function route(d){
+ for(let h=d;h.includes('.');h=h.slice(h.indexOf('.')+1))if(Object.hasOwn(state.rules,h))return state.rules[h];
+}
+function showEvidence(){
+ el('Evidence').replaceChildren();
+ if(!state)return;
+ for(const [d,info] of evidence){
+  const id=route(d),target=el('Target').value;
+  line('Evidence',d+' · '+info+' · '+(id?label(id):'未指定出口'),id===target?{}:{['待加入 '+label(target)]:()=>stage(d,target)})
+ }
+}
+el('Har').onchange=async e=>{
+ const file=e.target.files[0];e.target.value='';if(!file)return;
+ evidence.clear();
+ try{
+  if(file.size>20000000)throw Error();
+  const entries=JSON.parse(await file.text()).log.entries;
+  if(!Array.isArray(entries))throw Error();
+  const counts=new Map();
+  for(const entry of entries){
+   let u;try{u=new URL(entry.request.url)}catch{continue}
+   const d=u.hostname.toLowerCase().replace(/\.$/,'');
+   if(!['https:','http:','wss:','ws:'].includes(u.protocol)||!d.includes('.')||!/^[a-z0-9.-]+[a-z]$/.test(d))continue;
+   counts.set(d,(counts.get(d)||0)+1);
+   if(counts.size>500)throw Error()
+  }
+  if(!counts.size)throw Error();
+  for(const [d,n] of counts)evidence.set(d,'HAR · '+n+' 次請求');
+  message('已讀取 '+counts.size+' 個域名，未更改分流。')
+ }catch{message('無法讀取，請選擇有效 HAR，最多 20 MB、500 個域名。')}
+ showEvidence()
+};
+el('Target').onchange=showEvidence;
+const label=k=>state.profiles[k]?.name||k;
+const local=new Intl.DisplayNames(['zh-Hant'],{type:'region'});
+function message(text){el('Message').textContent=text}
+function line(parent,text,buttons={},warn=false){
+ const div=document.createElement('div'),span=document.createElement('span');div.className='region-line';if(warn)span.className='problem';
+ span.textContent=text;div.append(span);
+ for(const [caption,fn] of Object.entries(buttons)){const b=document.createElement('button');b.type='button';b.textContent=caption;b.onclick=fn;div.append(b)}
+ el(parent).append(div)
+}
+async function request(payload){
+ const res=await fetch('/api/purevpn/regions',payload?{method:'POST',headers:{'Content-Type':'application/json','X-Dnscomplex-PureVPN':'1'},body:JSON.stringify(payload)}:{cache:'no-store'});
+ const result=await res.json();if(!res.ok)throw Error(result.error||result.message||'請刷新確認');return result
+}
+async function load(){
+ if(busy)return;busy=true;
+ try{state=await request();draw()}catch(e){message(e.message)}finally{busy=false}
+}
+async function save(action,values={}){
+ if(busy)return;busy=true;
+ try{
+ const data={version:state.version,action,immediate:el('Now').checked,...values};
+ let r=await request(data);
+ if(r.confirm){if(!confirm(Object.entries(r.confirm).map(([d,k])=>d+' 從 '+label(k)+' 轉到 '+label(data.id)).join('\n')))return;r=await request({...data,transfer:r.confirm})}
+ if(action==='profile'){form.reset();form.hidden=true}
+ if(action==='rules'||action==='group'||action==='remove_group')resetGroup();
+ message(action==='test'?'正在隔離環境測試，請稍候。':'已更新。');state=await request();draw();if(r.id&&action==='profile')el('Target').value=r.id;
+ }catch(e){message(e.message)}finally{busy=false}
+}
+function nodes(){
+ const old=el('Nodes').value,q=el('Search').value.toLowerCase(),list=el('Nodes');list.replaceChildren();
+ for(const n of state.nodes){const text=[n.region,local.of(n.region),n.country,n.city,n.hostname].join(' · ');if(text.toLowerCase().includes(q))list.add(new Option(text,n.hostname))}
+ if([...list.options].some(o=>o.value===old))list.value=old;
+ if((!editing||q)&&f.mode.value==='pure')choose();
+}
+function choose(){const n=state.nodes.find(n=>n.hostname===el('Nodes').value);if(n)f.region.value=n.region}
+function mode(){
+ el('Pure').hidden=f.mode.value!=='pure';
+ for(const l of root.querySelectorAll('[data-modes]'))l.hidden=!l.dataset.modes.split(' ').includes(f.mode.value);
+}
+function edit(key){
+ editing=key;form.reset();const p=state.profiles[key];form.hidden=false;
+ if(p){f.title.value=p.name;f.mode.value=p.pure?'pure':p.mode;f.region.value=p.region;f.host.value=p.host||'';f.remote.value=p.remote||'';f.port.value=p.port||1080}
+ nodes();if(p?.pure)el('Nodes').value=p.host;mode();f.title.focus()
+}
+function draw(){
+ const target=el('Target'), old=target.value;target.replaceChildren(new Option('強制 Default','default'));
+ for(const key of ['Rows','Rules','Learning','Alerts'])el(key).replaceChildren();
+ const warning=state.login_required&&state.saved?'PureVPN 需要重新登入或完成驗證，自動登入已暫停。':state.session_failed?'PureVPN 未能確認登入，請檢查連線或重新登入。':'';
+ banner.hidden=!warning;
+ if(warning&&banner.dataset.warning!==warning){
+  const link=document.createElement('button');link.textContent='處理 PureVPN 登入';
+  link.onclick=()=>{document.querySelector('[data-tab="split"]')?.click();const pane=document.getElementById('purevpnLogin');if(pane){pane.open=true;pane.scrollIntoView()}};
+  banner.replaceChildren(warning+' 保留上一份節點清單。 ',link);banner.dataset.warning=warning
+ }
+ if(warning)line('Alerts',warning+' 請展開下方登入管理。',{},true);
+ else if(state.login_required)line('Alerts','PureVPN 需要重新登入或完成驗證。請展開下方登入管理。');
+ else if(!state.saved)line('Alerts','目前沿用會員工作階段。請在下方登入管理儲存會員帳密，才可在過期後自動登入。');
+ const statuses={checking:'檢查中',ok:'正常',mismatch:'地區不符，仍放行',blocked:'已手動禁止',offline:'未連線，已阻擋',unverified:'出口未能驗證'};
+ for(const [id,p] of Object.entries(state.profiles)){
+  target.add(new Option(p.name,id));const h=state.health[id]||{};
+  const actions={'測試':()=>save('check',{id}),'編輯':()=>edit(id),[p.blocked?'解除禁止':'禁止']:()=>save('block',{id,blocked:!p.blocked}),'刪除':()=>confirm('刪除 '+p.name+'？')&&save('delete',{id})};
+  line('Rows',[p.name,p.mode.toUpperCase(),p.region+' → '+(h.country||'?'),h.ip,h.ms? h.ms+' ms':'',p.blocked?'已手動禁止':statuses[h.status]||'待測',Object.values(state.rules).filter(v=>v===id).length+' 個網站'].filter(Boolean).join(' · '),actions,h.status!=='ok')
+ }
+ if([...target.options].some(o=>o.value===old))target.value=old;
+ for(const [ip,keys] of Object.entries(state.conflicts))line('Alerts','IP 衝突，已阻擋 '+ip+' · '+keys.map(label).join(' / '));
+ const grouped=new Set();
+ for(const [name,members] of Object.entries(state.groups||{})){
+  members.forEach(d=>grouped.add(d));
+  line('Rules',name+' · '+members.length+' 個域名 → '+label(state.rules[members[0]])+'\n'+members.join(' · '),{'編輯群組':()=>editGroup(name),'移除整組':()=>confirm('移除「'+name+'」全部 '+members.length+' 條規則？')&&save('remove_group',{group:name})})
+ }
+ for(const [d,id] of Object.entries(state.rules))if(!grouped.has(d))line('Rules',d+' → '+label(id),{'轉移':()=>{if(groupEdit)return alert('請先完成群組編輯');el('Domains').value=d;target.focus()},'移除':()=>confirm('移除 '+d+'？')&&save('remove',{domain:d})});
+ showEvidence();drawLearning();
+ const t=state.test;el('Result').textContent=t.pending?'測試中…':t.host?[t.host,t.exit_ip,t.country,t.latency_ms?t.latency_ms+' ms':'',t.exit_ip?'':t.reason].join(' '):'';
+}
+function drawLearning(){
+ if(!state)return;
+ el('Learning').replaceChildren();
+ const filter=el('Filter').value.trim().toLowerCase();
+ if(state.manual)line('Learning',state.manual[1]+' 偵測至 '+new Date(state.manual[0]*1000).toLocaleTimeString());
+ for(const [d,rows] of Object.entries(state.suggestions))for(const [id,r] of Object.entries(rows)){
+  if(route(d)||!(d+' '+(r.source||'')).includes(filter))continue;
+  line('Learning',d+' · '+label(id)+(r.source?' · 最近來源 '+r.source:'')+' · '+r.count+' 次 · '+new Date(r.last*1000).toLocaleString()+(Object.keys(rows).length>1?' · 可能共用':''),{'待加入':()=>stage(d,id),'忽略':()=>save('ignore',{domain:d})})
+ }
+}
+el('Filter').oninput=drawLearning;
+el('New').onclick=()=>state&&edit(null);el('Cancel').onclick=()=>{form.reset();form.hidden=true};
+f.mode.onchange=()=>{mode();if(f.mode.value==='pure')choose()};el('Search').oninput=nodes;el('Nodes').onchange=choose;el('Test').onclick=()=>save('test',{host:el('Nodes').value});
+form.onsubmit=e=>{e.preventDefault();const pure=f.mode.value==='pure';save('profile',{id:editing,name:f.title.value,mode:pure?'ipsec':f.mode.value,region:f.region.value,pure,host:pure?el('Nodes').value:f.host.value,port:f.port.value,remote:pure?'pointtoserver.com':f.remote.value,user:f.user.value,password:f.password.value,uri:f.uri.value})};
+el('Add').onclick=()=>{
+ const group=el('Group').value.trim(),id=el('Target').value,domains=el('Domains').value.toLowerCase().split(/[\s,，]+/).filter(Boolean);
+ if(groupEdit&&!group)return message('編輯期間須保留群組名稱。');
+ if(!group)return save('rules',{id,domains});
+ if(groupEdit&&groupEdit.version!==state.version)return message('設定已變更，請取消編輯後重開群組。');
+ const removed=groupEdit?.members.filter(d=>!domains.includes(d))||[];
+ if(confirm('儲存「'+group+'」到 '+label(id)+'？\n'+domains.join('\n')+(removed.length?'\n移除規則：'+removed.join('、'):'')))
+  save('group',{group,original:groupEdit?.name,id,domains})
+};
+el('Detect').onclick=()=>save('detect',{client:el('Client').value,id:el('Target').value});
+el('Stop').onclick=()=>save('stop');el('Clear').onclick=()=>confirm('清除所有學習紀錄？')&&save('clear');
+el('Reload').onclick=load;load();setInterval(()=>{if(root.offsetWidth&&!document.hidden)load()},10000);setInterval(()=>{if(!root.offsetWidth&&!document.hidden)load()},60000)
+})();
+</script>
+DNSCOMPLEX_PUREVPN_REGIONS_HTML
+  chmod_target 0644 /usr/local/share/dnscomplex/regions/regions.html
+  write_file /usr/local/share/dnscomplex/regions/dnscomplex-regions.service <<'DNSCOMPLEX_PUREVPN_DNSCOMPLEX_REGIONS_SERVICE'
+[Unit]
+Description=dnscomplex regional DNS and VPN routing
+After=nftables.service dnscomplex-network-ready.service strongswan.service sing-box.service smartdns.service
+Wants=dnscomplex-network-ready.service
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/bin/python3 -B -u /opt/dnscomplex-regions/daemon.py
+RuntimeDirectory=dnscomplex-regions
+RuntimeDirectoryMode=0700
+StateDirectory=dnscomplex-regions
+StateDirectoryMode=0700
+UMask=0077
+Restart=always
+RestartSec=2
+KillMode=control-group
+TimeoutStopSec=10
+TasksMax=512
+MemoryMax=768M
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
+DNSCOMPLEX_PUREVPN_DNSCOMPLEX_REGIONS_SERVICE
+  chmod_target 0644 /usr/local/share/dnscomplex/regions/dnscomplex-regions.service
+  write_file /usr/local/share/dnscomplex/regions/enable.sh <<'DNSCOMPLEX_PUREVPN_ENABLE_SH'
+#!/bin/bash
+# First activation only. Never overwrite an existing regional installation.
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")"
+[[ $EUID == 0 ]]
+exec 8>/run/lock/dnscomplex-maintenance.lock
+flock -w 30 8
+app=/opt/dnscomplex-regions
+unit=/etc/systemd/system/dnscomplex-regions.service
+ui=/opt/dnscomplex-purevpn-selector/regions.html
+state=/var/lib/dnscomplex-regions
+persist=/etc/nftables.d/regions.nft
+for path in "$app" "$unit" "$ui" "$state" "$persist"; do
+  if [[ -e $path || -L $path ]]; then echo "Already present: $path" >&2; exit 1; fi
+done
+for cmd in ip nft conntrack curl dig sing-box; do command -v "$cmd" >/dev/null; done
+systemctl is-active --quiet dnscomplex-purevpn-https.service
+systemctl is-active --quiet dnscomplex-web.service
+test -f /etc/dnscomplex/purevpn-login-url
+test -z "$(ip -4 rule show pref 8900)"
+test -z "$(ip -4 route show table 1988 2>/dev/null || true)"
+tables=$(nft list tables)
+if grep -qw dc_regions <<<"$tables"; then exit 1; fi
+/usr/bin/python3 -B - <<'PY'
+import dns.asyncquery, daemon
+from purevpn_select import load_config
+cfg = load_config()
+for key, expected in [('SINGBOX_DNS_LISTEN','127.0.0.1'), ('SINGBOX_DNS_PORT','1053'),
+                      ('SMARTDNS_DEFAULT_PORT','6053'), ('DNSCOMPLEX_WEB_TLS_MODE','external')]:
+    if str(cfg.get(key, expected)) != expected:
+        raise SystemExit('Unsupported setting: ' + key)
+PY
+probe() {
+  dig @127.0.0.1 -p "$1" "${@:2}" +short +tries=1 +time=5 example.com A | grep -E '^[0-9]+\.' >/dev/null
+}
+probe 6053
+probe 1053 +tcp
+rollback() {
+  trap - ERR INT TERM
+  systemctl disable --now dnscomplex-regions.service || true
+  nft delete table inet dc_regions 2>/dev/null || true
+  ip -4 rule del pref 8900 fwmark 0x4d01 lookup 1988 2>/dev/null || true
+  ip -4 route del local default dev lo table 1988 2>/dev/null || true
+  backup=$(mktemp -d /var/backups/dnscomplex-regions.XXXXXX)
+  for path in "$app" "$unit" "$ui" "$state" "$persist"; do
+    if [[ -e $path ]]; then mv "$path" "$backup/"; fi
+  done
+  systemctl daemon-reload
+  echo "Activation failed. Files saved in $backup" >&2
+  exit 1
+}
+trap rollback ERR INT TERM
+install -d -m 0755 "$app"
+install -m 0644 daemon.py network.py policy.py resolver.py "$app/"
+install -m 0644 dnscomplex-regions.service "$unit"
+systemctl daemon-reload
+systemctl enable --now dnscomplex-regions.service
+for i in {1..20}; do
+  if [[ -S /run/dnscomplex-regions/control ]] && nft list table inet dc_regions >/dev/null 2>&1; then break; fi
+  sleep 1
+done
+test -S /run/dnscomplex-regions/control
+nft list table inet dc_regions >/dev/null
+probe 19053 +tcp
+probe 1053 +tcp
+install -m 0644 regions.html "$ui"
+trap - ERR INT TERM
+DNSCOMPLEX_PUREVPN_ENABLE_SH
+  chmod_target 0755 /usr/local/share/dnscomplex/regions/enable.sh
 }
 # END GENERATED PUREVPN PAYLOAD
 
@@ -26720,7 +28549,7 @@ HTML = r"""<!doctype html>
         <div class="section-head"><h2>SmartDNS 自訂解析</h2></div>
         <p class="muted" id="addressHelp">每行一個完整網域及一個 IPv4 或 IPv6，最多 256 行。只匹配該網域，不包括子網域。刪除對應行即可移除規則。IPv6 仍受分流政策限制。</p>
         <div class="field"><label for="addressRules">網域 = IP 位址</label>
-          <textarea id="addressRules" rows="5" spellcheck="false" autocapitalize="off" aria-describedby="addressHelp" placeholder="nas.example.com = 192.168.8.10&#10;home.example.com = 2001:db8::10" disabled></textarea>
+          <textarea id="addressRules" rows="5" spellcheck="false" autocapitalize="off" aria-describedby="addressHelp" placeholder="nas.example.com = 192.0.2.10&#10;home.example.com = 2001:db8::10" disabled></textarea>
         </div>
         <div class="row"><button class="primary" onclick="saveAddresses()">套用自訂解析</button><button onclick="resetAddresses()">重新讀取</button><span class="muted">套用時會短暫重啟 SmartDNS。</span></div>
         <pre id="addressOutput" role="status" aria-live="polite"></pre>

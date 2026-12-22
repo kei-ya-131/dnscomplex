@@ -5,7 +5,7 @@ import socket
 import tempfile
 import threading
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'tools' / 'purevpn_server.py'
@@ -72,6 +72,37 @@ class PanelBoundary(unittest.TestCase):
         finally:
             connection.close()
 
+    def test_session_checks_and_verification_latch(self):
+        root = Path(self.folder.name)
+        with patch.object(panel, 'STATE', root), patch.object(panel, 'CATALOG', root/'nodes.json'), patch.object(panel, 'WEBSOCKET', root/'ws'), patch.object(panel, 'drain_browser_children'):
+            r = panel.Runner()
+            with patch.object(r, 'start', return_value=True) as start:
+                self.assertFalse(r.maintain())
+                (root/'membership.json').touch()
+                self.assertTrue(r.maintain())
+                start.assert_called_once_with('check')
+                (root/'last-session').write_text('now')
+                self.assertFalse(r.maintain())
+                (root/'last-session').unlink()
+                job = Mock()
+                job.wait.return_value = 3
+                r.finish(job, 120)
+                self.assertTrue(panel.Runner().snapshot()['required'])
+                self.assertFalse(r.maintain())
+                (root/'login-required').unlink()
+                job.wait.return_value = 1
+                r.finish(job, 120)
+                self.assertTrue(panel.Runner().snapshot()['failed'])
+                r.status = 'login'
+                (root/'last-session').write_text('now')
+                self.assertEqual(r.snapshot()['status'], 'collecting')
+                self.assertFalse(r.snapshot()['viewer'])
+                job.wait.return_value = 0
+                r.finish(job, 120)
+                self.assertFalse(panel.Runner().snapshot()['failed'])
+                self.assertIn('--check-session', panel.collector_command(True, True))
+                self.assertNotIn('--check-session', panel.collector_command(True))
+
     def test_cross_origin_and_plain_get_cannot_start_the_browser(self):
         for origin in (None, 'http://192.0.2.40:8088', 'null', 'https://example.org'):
             headers = {'X-PureVPN-Action': '1'}
@@ -80,6 +111,33 @@ class PanelBoundary(unittest.TestCase):
             self.assertEqual(self.request('POST', '/actions/login', headers)[0], 403)
         self.assertEqual(self.request('GET', '/actions/login')[0], 404)
         self.server.runner.start.assert_not_called()
+
+    def test_membership_private_no_echo_and_forget(self):
+        root = Path(self.folder.name)
+        with patch.object(panel,'STATE',root),patch.object(panel,'PROFILE',root/'browser'),patch.object(panel,'CATALOG',root/'nodes.json'):
+            self.server.runner = panel.Runner()
+            headers={'Origin':panel.PORTAL,'X-PureVPN-Action':'1','Content-Type':'application/json'}
+            data=b'{"email":"fixture@example.org","password":"test-sensitive-value"}'
+            def send(body, expected):
+                c=UnixHTTP(self.endpoint)
+                try:
+                    c.request('POST','/actions/member',body,headers)
+                    response=c.getresponse()
+                    self.assertEqual(response.status,expected)
+                    self.assertNotIn(b'test-sensitive-value',response.read())
+                finally:
+                    c.close()
+            headers['Origin']='https://invalid.example'
+            send(data,403)
+            self.assertFalse((root/'membership.json').exists())
+            headers['Origin']=panel.PORTAL
+            send(data,204)
+            self.assertEqual((root/'membership.json').stat().st_mode&0o777,0o600)
+            state=self.server.runner.snapshot()
+            self.assertTrue(state['saved'])
+            self.assertNotIn('test-sensitive-value',str(state))
+            send(b'{"erase":true}',204)
+            self.assertFalse((root/'membership.json').exists())
 
     def test_login_mints_secure_cookie_and_wrong_view_token_is_rejected(self):
         status, cookie = self.request('POST', '/actions/login', {'Origin': panel.PORTAL, 'X-PureVPN-Action': '1', 'Content-Length': '0'})

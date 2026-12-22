@@ -24,19 +24,54 @@ PROFILE = STATE / 'browser'
 CATALOG = STATE / 'candidates.json'
 PANEL = RUN / 'panel.sock'
 WEBSOCKET = RUN / 'ws.sock'
-LOGIN_LIMIT = 8 * 60
-REFRESH_LIMIT = 3 * 60
+LOGIN_LIMIT = 20 * 60
+REFRESH_LIMIT = 15 * 60
 COOKIE = '__Secure-purevpn-view'
 
 PAGE = '''<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PureVPN 節點</title><style>
 body{margin:0;background:#fff;color:#17202a;font:14px system-ui,sans-serif}main{padding:14px}.actions{display:flex;align-items:center;flex-wrap:wrap;gap:8px}button{font:inherit;padding:8px 11px;border-radius:6px;cursor:pointer;border:1px solid #d7dde6;background:#fff;color:#17202a}button.primary{background:#0b5cad;color:#fff;border-color:#0b5cad}a{color:#0b5cad}p{margin:0 0 10px;color:#687385;line-height:1.5}#state{margin:10px 0 0}iframe{display:block;width:100%;height:clamp(350px,58vw,620px);margin-top:12px;border:0;border-radius:6px;background:#132335}[hidden]{display:none!important}
-</style></head><body><main><p>完成 PureVPN 官方登入和人機驗證後，閘道會自動收集節點。</p><div class="actions"><button class="primary" data-action="login">開啟 PureVPN 登入</button><button data-action="refresh">立即更新清單</button><button data-action="stop">停止操作</button><button data-action="forget">清除登入工作階段</button><a href="candidates.json">下載候選 JSON</a></div><p id="state" role="status"></p><iframe id="remote" title="PureVPN 官方登入畫面" hidden></iframe></main><script>
-const labels={idle:'尚未執行',login:'等候 PureVPN 登入或收集完成',refresh:'正在收集節點',done:'收集完成',login_required:'PureVPN 要求重新登入',failed:'收集失敗，保留上一份清單',stopped:'操作已停止',forgotten:'已清除登入工作階段',timeout:'操作逾時，保留上一份清單'};
-const frame=document.getElementById('remote'); const line=document.getElementById('state'); let showViewer=false;
-async function read(){const res=await fetch('status',{cache:'no-store'});if(!res.ok)return;const state=await res.json();line.textContent=(labels[state.status]||state.status)+(state.collected_at ? ' · '+state.count+' 個候選 · '+new Date(state.collected_at).toLocaleString():'');
-if(showViewer&&state.status==='login'&&state.viewer){if(frame.hidden){frame.src='novnc/vnc.html?autoconnect=true&resize=scale&path='+encodeURIComponent('/purevpn/websockify');frame.hidden=false;}}else if(!frame.hidden){frame.hidden=true;frame.removeAttribute('src');}}
-for(const btn of document.querySelectorAll('[data-action]'))btn.onclick=async()=>{const action=btn.dataset.action;if(action==='forget'&&!window.confirm('清除 PureVPN 登入工作階段？'))return;
-const res=await fetch('actions/'+action,{method:'POST',headers:{'X-PureVPN-Action':'1'}});if(!res.ok){line.textContent=res.status===409?'已有操作進行中。':'無法執行操作。';return;}showViewer=action==='login';await read();};
+</style></head><body><main><p>完成 PureVPN 官方登入和人機驗證後，閘道會自動收集節點。</p><form id="member"><label>PureVPN 會員電郵 <input type="email" autocomplete="username" required></label>
+<label>會員密碼 <input type="password" autocomplete="current-password" required></label>
+<button>儲存並啟用自動重新登入</button><button type="button" id="erase">移除帳密</button></form>
+<p id="memberState"></p><div class="actions"><button class="primary" data-action="login">開啟 PureVPN 登入</button><button data-action="check">檢查登入狀態</button><button data-action="refresh">立即更新清單</button><button data-action="stop">停止操作</button><button data-action="forget">清除登入工作階段</button><a href="candidates.json">下載候選 JSON</a></div><p id="state" role="status"></p><div id="connection" hidden><span id="hint" role="alert"></span> <button id="reconnect">重新連接登入畫面</button></div><iframe id="remote" title="PureVPN 官方登入畫面" hidden></iframe></main><script>
+const labels={idle:'尚未執行',login:'正在開啟官方登入，請按畫面完成驗證',collecting:'登入已確認，正在收集節點',check:'正在確認工作階段',checked:'工作階段有效',refresh:'正在收集節點',done:'收集完成',login_required:'PureVPN 要求重新登入',failed:'收集失敗，保留上一份清單',stopped:'操作已停止',forgotten:'已清除登入工作階段',timeout:'操作逾時，保留上一份清單'};
+const frame=document.getElementById('remote'); const line=document.getElementById('state'); const connection=document.getElementById('connection'),hint=document.getElementById('hint');
+let started=0, serial=0;
+function connect(){
+ started=Date.now();hint.textContent='正在連接登入畫面…';
+ frame.src='novnc/vnc.html?autoconnect=true&resize=scale&path='+encodeURIComponent('/purevpn/websockify');
+ frame.hidden=false;
+}
+document.getElementById('reconnect').onclick=connect;
+const member=document.querySelector('#member'), memberState=document.querySelector('#memberState');
+async function saveMember(value){
+ const res=await fetch('actions/member',{method:'POST',headers:{'X-PureVPN-Action':'1','Content-Type':'application/json'},body:JSON.stringify(value)});
+ member.reset();
+ if(!res.ok){alert('無法更新，請確認沒有操作進行中及帳密格式正確。');return}
+ await read();
+}
+member.onsubmit=e=>{e.preventDefault();saveMember({email:member.elements[0].value,password:member.elements[1].value})};
+document.querySelector('#erase').onclick=()=>{if(confirm('移除帳密及登入狀態？'))saveMember({erase:true})};
+async function read(){
+ const id=++serial;
+ let state;
+ try{const res=await fetch('status',{cache:'no-store'});if(!res.ok)throw Error();state=await res.json()}
+ catch{if(id===serial)line.textContent='暫時未能讀取登入狀態，稍後會自動重試。';return}
+ if(id!==serial)return;
+ memberState.textContent=(state.saved?'已啟用定期檢查及自動重新登入':'未儲存會員帳密')+(state.last?' · 上次確認登入 '+new Date(state.last).toLocaleString():'')+(state.required?' · 自動登入已暫停，請開啟登入完成人手驗證':state.failed?' · 未能確認登入，請檢查連線或重新登入':'');
+line.textContent=(labels[state.status]||state.status)+(state.collected_at ? ' · '+state.count+' 個候選 · '+new Date(state.collected_at).toLocaleString():'');
+connection.hidden=!state.authorized;
+if(state.authorized){
+ if(frame.hidden)connect();
+ const connected=frame.contentDocument?.documentElement.classList.contains('noVNC_connected');
+ if(connected)hint.textContent='登入畫面已連接';
+ else if(Date.now()-started>8000)hint.textContent='畫面未能連接，請確認瀏覽器信任閘道 HTTPS 憑證後重連。';
+}else{
+ if(state.viewer)line.textContent='請返回開啟登入的瀏覽器完成驗證。';
+ if(!frame.hidden){frame.hidden=true;frame.removeAttribute('src')}
+}}
+for(const btn of document.querySelectorAll('[data-action]'))btn.onclick=async()=>{const action=btn.dataset.action;if(action==='forget'&&!window.confirm('清除閘道上的 PureVPN 登入工作階段？'))return;
+const res=await fetch('actions/'+action,{method:'POST',headers:{'X-PureVPN-Action':'1'}});if(!res.ok){line.textContent=res.status===409?'已有操作進行中。':'無法執行操作。';return;}await read();};
 new ResizeObserver(()=>parent.postMessage({purevpnPanelHeight:document.querySelector('main').offsetHeight},location.origin)).observe(document.querySelector('main'));
 read();setInterval(read,2000);
 </script></body></html>'''
@@ -99,10 +134,10 @@ def drain_browser_children():
     raise RuntimeError('Browser subprocesses did not leave the dedicated service')
 
 
-def collector_command(background):
+def collector_command(background, check=False):
     cmd = ['/usr/bin/node', str(APP / 'purevpn_collect.cjs'), '--profile', str(PROFILE)]
     if background:
-        cmd = virtual_display(cmd + ['--background'])
+        cmd = virtual_display(cmd + ['--background'] + (['--check-session'] if check else []))
     return cmd + [str(CATALOG)]
 
 
@@ -143,10 +178,26 @@ class Runner:
     def __init__(self):
         self.lock = threading.RLock()
         self.status = 'idle'
+        self.session_before = None
         self.process = None
         self.token = None
         self.deadline = 0
         self.cancelled = False
+
+    def session_stamp(self):
+        try:
+            return (STATE/'last-session').stat().st_mtime_ns
+        except FileNotFoundError:
+            return None
+
+    def maintain(self):
+        with self.lock:
+            if not (STATE/'membership.json').exists() or (STATE/'login-required').exists():
+                return False
+            stamp = self.session_stamp()
+            if stamp and time.time_ns() - stamp < 4 * 3600 * 10**9:
+                return False
+            return self.start('check')
 
     def start(self, kind):
         with self.lock:
@@ -156,10 +207,16 @@ class Runner:
                 WEBSOCKET.unlink(missing_ok=True)
                 command = virtual_display([sys.executable, str(Path(__file__).resolve()), '--console'])
             else:
-                command = collector_command(True)
+                command = collector_command(True, kind == 'check')
+            if kind == 'check' and (STATE/'login-required').exists():
+                self.status = 'login_required'
+                return True
+            self.session_before = self.session_stamp()
             self.cancelled = False
             token = secrets.token_urlsafe(32) if kind == 'login' else None
             limit = LOGIN_LIMIT if kind == 'login' else REFRESH_LIMIT
+            if kind == 'check':
+                limit = 120
             try:
                 job = subprocess.Popen(command, start_new_session=True)
             except OSError:
@@ -186,6 +243,16 @@ class Runner:
             # systemd removes the whole cgroup before restarting the listener.
             os._exit(1)
         with self.lock:
+            if not self.cancelled:
+                if final == 'login_required':
+                    (STATE/'login-required').touch(mode=0o600)
+                failure = STATE/'session-failed'
+                if final == 'done' or self.session_stamp() != self.session_before:
+                    failure.unlink(missing_ok=True)
+                elif final in ('failed', 'timeout'):
+                    failure.touch(mode=0o600)
+            if self.status == 'check' and final == 'done':
+                final = 'checked'
             self.status = 'stopped' if self.cancelled else final
             self.process = None
 
@@ -205,17 +272,43 @@ class Runner:
                 return False
             if PROFILE.exists():
                 shutil.rmtree(PROFILE)
+            (STATE/'last-session').unlink(missing_ok=True)
+            (STATE/'login-required').touch(mode=0o600)
+            (STATE/'session-failed').unlink(missing_ok=True)
             self.status = 'forgotten'
+            return True
+
+    def membership(self, value):
+        with self.lock:
+            if self.process is not None:
+                return False
+            path = STATE / 'membership.json'
+            if value == {'erase': True}:
+                path.unlink(missing_ok=True)
+                return self.forget()
+            if not isinstance(value,dict) or set(value) != {'email','password'}:
+                return False
+            if not all(isinstance(v,str) and v.isprintable() and 0<len(v)<=1024 for v in value.values()) or '@' not in value['email']:
+                return False
+            with tempfile.NamedTemporaryFile(dir=STATE,delete=False) as f:
+                f.write(json.dumps(value,ensure_ascii=False).encode())
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(f.name,path)
+            (STATE/'login-required').unlink(missing_ok=True)
             return True
 
     def valid_viewer(self, token):
         with self.lock:
-            return bool(self.token and token.isascii() and time.monotonic() < self.deadline and
+            return bool(self.token and self.session_stamp() == self.session_before and token.isascii() and time.monotonic() < self.deadline and
                         WEBSOCKET.is_socket() and hmac.compare_digest(token, self.token))
 
     def snapshot(self):
         with self.lock:
-            result = {'status': self.status, 'viewer': bool(self.token and WEBSOCKET.is_socket()),
+            collecting = self.status == 'login' and self.session_stamp() != self.session_before
+            result = {'status': 'collecting' if collecting else self.status,
+                      'viewer': bool(not collecting and self.token and WEBSOCKET.is_socket()),
+                      'failed': (STATE/'session-failed').exists(),
                       'collected_at': None, 'count': 0}
         try:
             report = json.loads(CATALOG.read_text())
@@ -223,6 +316,8 @@ class Runner:
             result['count'] = len(report['candidates'])
         except (OSError, ValueError, KeyError, TypeError):
             pass
+        result.update(saved=(STATE/'membership.json').exists(),required=(STATE/'login-required').exists(),
+                      last=(STATE/'last-session').read_text()[:40] if (STATE/'last-session').exists() else None)
         return result
 
 
@@ -246,23 +341,28 @@ class PanelHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def view_token(self):
+        cookies = SimpleCookie()
+        try:
+            cookies.load(self.headers.get('Cookie', ''))
+            token = cookies[COOKIE].value if COOKIE in cookies else ''
+        except CookieError:
+            token = ''
+        return token
+
     def do_GET(self):
         runner = self.server.runner
         if self.path == '/view-authorize':
             if self.headers.get_all('Origin') != [PORTAL]:
                 self.answer(403)
                 return
-            cookies = SimpleCookie()
-            try:
-                cookies.load(self.headers.get('Cookie', ''))
-                token = cookies[COOKIE].value if COOKIE in cookies else ''
-            except CookieError:
-                token = ''
-            self.answer(204 if runner.valid_viewer(token) else 403)
+            self.answer(204 if runner.valid_viewer(self.view_token()) else 403)
         elif self.path == '/':
             self.answer(200, PAGE.encode(), 'text/html; charset=utf-8')
         elif self.path == '/status':
-            self.answer(200, json.dumps(runner.snapshot()).encode())
+            state = runner.snapshot()
+            state['authorized'] = state['viewer'] and runner.valid_viewer(self.view_token())
+            self.answer(200, json.dumps(state).encode())
         elif self.path == '/candidates.json':
             try:
                 body = CATALOG.read_bytes()
@@ -275,12 +375,23 @@ class PanelHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         if (self.headers.get_all('Origin') != [PORTAL] or self.headers.get_all('X-PureVPN-Action') != ['1'] or
-                self.headers.get_all('Content-Length', ['0']) != ['0'] or self.headers.get('Transfer-Encoding')):
+                self.headers.get('Transfer-Encoding') or
+                (self.path != '/actions/member' and self.headers.get_all('Content-Length', ['0']) != ['0'])):
             self.answer(403)
             return
         runner = self.server.runner
         try:
-            if self.path in ('/actions/login', '/actions/refresh'):
+            if self.path == '/actions/member':
+                try:
+                    length, = self.headers.get_all('Content-Length', [])
+                    if self.headers.get_content_type() != 'application/json' or not 1 <= int(length) <= 4096:
+                        raise ValueError
+                    data = json.loads(self.rfile.read(int(length)))
+                except (ValueError, RecursionError):
+                    self.answer(400)
+                    return
+                self.answer(204 if runner.membership(data) else 409)
+            elif self.path in ('/actions/login', '/actions/refresh', '/actions/check'):
                 kind = self.path.rsplit('/', 1)[1]
                 if not runner.start(kind):
                     self.answer(409)
@@ -320,9 +431,20 @@ if __name__ == '__main__':
                 due.wait()
                 due.clear()
                 try:
-                    server.runner.start('refresh')
+                    while not server.runner.start('refresh'):
+                        time.sleep(5)
                 except OSError:
                     pass
 
+        def maintenance():
+            # A short check shares the runner and profile with the daily collection.
+            while True:
+                try:
+                    server.runner.maintain()
+                except OSError:
+                    (STATE/'session-failed').touch(mode=0o600)
+                time.sleep(3600)
+
+        threading.Thread(target=maintenance, daemon=True).start()
         threading.Thread(target=scheduled, daemon=True).start()
         server.serve_forever()

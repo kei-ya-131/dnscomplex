@@ -1,0 +1,207 @@
+<section id="regions">
+<style>
+#regions{margin:16px 0}#regions .region-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,210px),1fr));gap:12px;margin:12px 0}
+#regions label{display:grid;gap:5px;font-size:14px}#regions input:not([type=checkbox]),#regions select,#regions textarea{box-sizing:border-box;min-width:0;width:100%;padding:9px}
+#regions [hidden]{display:none!important}#regions .region-line{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:10px 0;border-bottom:1px solid var(--line,#ddd)}#regions .region-line span{flex:1 1 220px;overflow-wrap:anywhere}
+#regions details{padding:12px 0}#regions summary{cursor:pointer;font-weight:650}#regions .problem{color:#ac5200}#regions button{white-space:nowrap}#regions #rRules span,#regions #rMessage{white-space:pre-line}
+</style>
+<div class="section-head"><h2>自訂地區分流</h2><div class="row"><button id="rReload">刷新</button><button id="rNew">＋ 新增分流</button></div></div>
+<p class="muted">AI、CN 沿用原有設定。未指定的網站維持 Default。地區不符時仍會使用指定連線，按「禁止」可停止通行。</p>
+<p role="status" id="rMessage"></p><div id="rAlerts" class="problem"></div><div id="rRows"></div>
+<form hidden id="rEditor">
+<div class="region-grid">
+<label>名稱<input name="title" required maxlength="40"></label>
+<label>預期地區代碼<input name="region" required pattern="[a-zA-Z]{2}" placeholder="HK"></label>
+<label>連線方式<select name="mode"><option value="pure">PureVPN · IPsec</option><option value="ipsec">手動 IPsec · IKEv2 EAP</option><option value="socks">SOCKS5</option><option value="xray">Xray</option></select></label>
+</div>
+<div id="rPure"><div class="region-grid"><label>搜尋國家、城市或代碼<input id="rSearch" placeholder="香港、Taipei、JP"></label><label>可用節點<select id="rNodes"></select></label></div>
+<button type="button" id="rTest">測試所選節點</button> <span id="rResult"></span>
+<p class="muted">使用已設定的 PureVPN 連線帳密。會員登入與自動同步可在下方「PureVPN 登入與清單管理」設定。</p></div>
+<div class="region-grid">
+<label data-modes="socks ipsec">伺服器<input name="host"></label><label data-modes="socks">端口<input name="port" type="number" min="1" max="65535" value="1080"></label>
+<label data-modes="ipsec">伺服器憑證名稱<input name="remote" placeholder="pointtoserver.com"></label>
+<label data-modes="socks ipsec">帳號<input name="user" autocomplete="off"></label>
+<label data-modes="socks ipsec">密碼<input type="password" name="password" autocomplete="new-password"></label>
+<label data-modes="xray">Xray URI<input type="password" name="uri" placeholder="vless://、vmess://、ss://、trojan://" autocomplete="off"></label></div>
+<p class="muted">編輯同一伺服器時，帳密留空可保留原值。</p>
+<button type="submit">儲存分流</button> <button type="button" id="rCancel">取消</button></form>
+<h3>指定網站</h3><div class="region-grid"><label>出口<select id="rTarget"></select></label>
+<label>網站群組名稱（留空為獨立規則）<input id="rGroup" maxlength="40" placeholder="例如 影片網站"></label>
+<label>域名，每行一個，包含子網域<textarea id="rDomains" rows="2" placeholder="example.com"></textarea></label></div>
+<button id="rAdd">加入規則</button> <button id="rCancelGroup" hidden>取消編輯</button> <input type="checkbox" id="rNow" checked> 立即生效，關閉能識別的舊連線
+<div id="rRules"></div>
+<details><summary>相關域名偵測與建議</summary>
+<p>先選擇上方出口，輸入裝置 IP，再於三分鐘內開啟網站。背景分析只使用本機 DNS 紀錄，保留 14 日。AdGuard 批次寫入紀錄，建議可能稍後才出現。其他應用程式也可能產生查詢，請核對後加入。</p>
+<div class="region-line"><input id="rClient" placeholder="裝置 IP"><button id="rDetect">開始偵測</button><button id="rStop">停止</button><button id="rClear">清除紀錄</button></div>
+<h4>核對網站請求</h4>
+<p>選擇上方出口。可在瀏覽器開發者工具「網絡」清空紀錄，重載單一網站、登入或播放，匯出已清理的 HAR 檔。只在本頁讀取域名，不上傳檔案。請勿分享檔案。共用服務加入後會影響其他網站。</p>
+<label>匯入網絡紀錄（上限 20 MB）<input type="file" id="rHar" accept=".har,.json"></label>
+<div id="rEvidence"></div>
+<h4>本機 DNS 建議</h4>
+<label>篩選候選或來源域名<input id="rFilter" type="search" placeholder="例如 watch.video.example"></label>
+<p>來源代表同一裝置最近查詢的分流網站，未必有直接關係。按「待加入」可逐個放入上方清單，核對後按「加入規則」。</p>
+<div id="rLearning"></div></details>
+</section>
+<script>
+(()=>{
+const root=document.getElementById('regions'), el=id=>root.querySelector('#r'+id), form=el('Editor'), f=form.elements;
+let state, editing=null, busy=false;
+const banner=document.createElement('div');
+banner.className='help-card';banner.setAttribute('role','alert');banner.hidden=true;
+(document.getElementById('overview')||root).prepend(banner);
+let evidence=new Map(),groupEdit=null;
+function resetGroup(){
+ groupEdit=null;el('Domains').value='';el('Group').value='';
+ el('CancelGroup').hidden=true;el('Add').textContent='加入規則';
+}
+function editGroup(name){
+ if((el('Domains').value||el('Group').value)&&!confirm('取代上方待加入清單？'))return;
+ const members=state.groups[name];
+ groupEdit={name,version:state.version,members};
+ el('Target').value=state.rules[members[0]];el('Group').value=name;
+ el('Domains').value=members.join('\n');el('CancelGroup').hidden=false;
+ el('Add').textContent='儲存群組';showEvidence();el('Group').focus()
+}
+el('CancelGroup').onclick=resetGroup;
+function stage(d,id){
+ const target=el('Target'),box=el('Domains'),names=box.value.split(/[\s,，]+/).filter(Boolean);
+ if(names.length&&target.value!==id){alert('上方清單已有另一出口的域名，請先處理。');return}
+ target.value=id;
+ box.value=[...new Set([...names,d])].join('\n');
+ message('待加入 '+label(id)+' · '+box.value.split('\n').length+' 個域名，核對後請按「加入規則」。');
+}
+function route(d){
+ for(let h=d;h.includes('.');h=h.slice(h.indexOf('.')+1))if(Object.hasOwn(state.rules,h))return state.rules[h];
+}
+function showEvidence(){
+ el('Evidence').replaceChildren();
+ if(!state)return;
+ for(const [d,info] of evidence){
+  const id=route(d),target=el('Target').value;
+  line('Evidence',d+' · '+info+' · '+(id?label(id):'未指定出口'),id===target?{}:{['待加入 '+label(target)]:()=>stage(d,target)})
+ }
+}
+el('Har').onchange=async e=>{
+ const file=e.target.files[0];e.target.value='';if(!file)return;
+ evidence.clear();
+ try{
+  if(file.size>20000000)throw Error();
+  const entries=JSON.parse(await file.text()).log.entries;
+  if(!Array.isArray(entries))throw Error();
+  const counts=new Map();
+  for(const entry of entries){
+   let u;try{u=new URL(entry.request.url)}catch{continue}
+   const d=u.hostname.toLowerCase().replace(/\.$/,'');
+   if(!['https:','http:','wss:','ws:'].includes(u.protocol)||!d.includes('.')||!/^[a-z0-9.-]+[a-z]$/.test(d))continue;
+   counts.set(d,(counts.get(d)||0)+1);
+   if(counts.size>500)throw Error()
+  }
+  if(!counts.size)throw Error();
+  for(const [d,n] of counts)evidence.set(d,'HAR · '+n+' 次請求');
+  message('已讀取 '+counts.size+' 個域名，未更改分流。')
+ }catch{message('無法讀取，請選擇有效 HAR，最多 20 MB、500 個域名。')}
+ showEvidence()
+};
+el('Target').onchange=showEvidence;
+const label=k=>state.profiles[k]?.name||k;
+const local=new Intl.DisplayNames(['zh-Hant'],{type:'region'});
+function message(text){el('Message').textContent=text}
+function line(parent,text,buttons={},warn=false){
+ const div=document.createElement('div'),span=document.createElement('span');div.className='region-line';if(warn)span.className='problem';
+ span.textContent=text;div.append(span);
+ for(const [caption,fn] of Object.entries(buttons)){const b=document.createElement('button');b.type='button';b.textContent=caption;b.onclick=fn;div.append(b)}
+ el(parent).append(div)
+}
+async function request(payload){
+ const res=await fetch('/api/purevpn/regions',payload?{method:'POST',headers:{'Content-Type':'application/json','X-Dnscomplex-PureVPN':'1'},body:JSON.stringify(payload)}:{cache:'no-store'});
+ const result=await res.json();if(!res.ok)throw Error(result.error||result.message||'請刷新確認');return result
+}
+async function load(){
+ if(busy)return;busy=true;
+ try{state=await request();draw()}catch(e){message(e.message)}finally{busy=false}
+}
+async function save(action,values={}){
+ if(busy)return;busy=true;
+ try{
+ const data={version:state.version,action,immediate:el('Now').checked,...values};
+ let r=await request(data);
+ if(r.confirm){if(!confirm(Object.entries(r.confirm).map(([d,k])=>d+' 從 '+label(k)+' 轉到 '+label(data.id)).join('\n')))return;r=await request({...data,transfer:r.confirm})}
+ if(action==='profile'){form.reset();form.hidden=true}
+ if(action==='rules'||action==='group'||action==='remove_group')resetGroup();
+ message(action==='test'?'正在隔離環境測試，請稍候。':'已更新。');state=await request();draw();if(r.id&&action==='profile')el('Target').value=r.id;
+ }catch(e){message(e.message)}finally{busy=false}
+}
+function nodes(){
+ const old=el('Nodes').value,q=el('Search').value.toLowerCase(),list=el('Nodes');list.replaceChildren();
+ for(const n of state.nodes){const text=[n.region,local.of(n.region),n.country,n.city,n.hostname].join(' · ');if(text.toLowerCase().includes(q))list.add(new Option(text,n.hostname))}
+ if([...list.options].some(o=>o.value===old))list.value=old;
+ if((!editing||q)&&f.mode.value==='pure')choose();
+}
+function choose(){const n=state.nodes.find(n=>n.hostname===el('Nodes').value);if(n)f.region.value=n.region}
+function mode(){
+ el('Pure').hidden=f.mode.value!=='pure';
+ for(const l of root.querySelectorAll('[data-modes]'))l.hidden=!l.dataset.modes.split(' ').includes(f.mode.value);
+}
+function edit(key){
+ editing=key;form.reset();const p=state.profiles[key];form.hidden=false;
+ if(p){f.title.value=p.name;f.mode.value=p.pure?'pure':p.mode;f.region.value=p.region;f.host.value=p.host||'';f.remote.value=p.remote||'';f.port.value=p.port||1080}
+ nodes();if(p?.pure)el('Nodes').value=p.host;mode();f.title.focus()
+}
+function draw(){
+ const target=el('Target'), old=target.value;target.replaceChildren(new Option('強制 Default','default'));
+ for(const key of ['Rows','Rules','Learning','Alerts'])el(key).replaceChildren();
+ const warning=state.login_required&&state.saved?'PureVPN 需要重新登入或完成驗證，自動登入已暫停。':state.session_failed?'PureVPN 未能確認登入，請檢查連線或重新登入。':'';
+ banner.hidden=!warning;
+ if(warning&&banner.dataset.warning!==warning){
+  const link=document.createElement('button');link.textContent='處理 PureVPN 登入';
+  link.onclick=()=>{document.querySelector('[data-tab="split"]')?.click();const pane=document.getElementById('purevpnLogin');if(pane){pane.open=true;pane.scrollIntoView()}};
+  banner.replaceChildren(warning+' 保留上一份節點清單。 ',link);banner.dataset.warning=warning
+ }
+ if(warning)line('Alerts',warning+' 請展開下方登入管理。',{},true);
+ else if(state.login_required)line('Alerts','PureVPN 需要重新登入或完成驗證。請展開下方登入管理。');
+ else if(!state.saved)line('Alerts','目前沿用會員工作階段。請在下方登入管理儲存會員帳密，才可在過期後自動登入。');
+ const statuses={checking:'檢查中',ok:'正常',mismatch:'地區不符，仍放行',blocked:'已手動禁止',offline:'未連線，已阻擋',unverified:'出口未能驗證'};
+ for(const [id,p] of Object.entries(state.profiles)){
+  target.add(new Option(p.name,id));const h=state.health[id]||{};
+  const actions={'測試':()=>save('check',{id}),'編輯':()=>edit(id),[p.blocked?'解除禁止':'禁止']:()=>save('block',{id,blocked:!p.blocked}),'刪除':()=>confirm('刪除 '+p.name+'？')&&save('delete',{id})};
+  line('Rows',[p.name,p.mode.toUpperCase(),p.region+' → '+(h.country||'?'),h.ip,h.ms? h.ms+' ms':'',p.blocked?'已手動禁止':statuses[h.status]||'待測',Object.values(state.rules).filter(v=>v===id).length+' 個網站'].filter(Boolean).join(' · '),actions,h.status!=='ok')
+ }
+ if([...target.options].some(o=>o.value===old))target.value=old;
+ for(const [ip,keys] of Object.entries(state.conflicts))line('Alerts','IP 衝突，已阻擋 '+ip+' · '+keys.map(label).join(' / '));
+ const grouped=new Set();
+ for(const [name,members] of Object.entries(state.groups||{})){
+  members.forEach(d=>grouped.add(d));
+  line('Rules',name+' · '+members.length+' 個域名 → '+label(state.rules[members[0]])+'\n'+members.join(' · '),{'編輯群組':()=>editGroup(name),'移除整組':()=>confirm('移除「'+name+'」全部 '+members.length+' 條規則？')&&save('remove_group',{group:name})})
+ }
+ for(const [d,id] of Object.entries(state.rules))if(!grouped.has(d))line('Rules',d+' → '+label(id),{'轉移':()=>{if(groupEdit)return alert('請先完成群組編輯');el('Domains').value=d;target.focus()},'移除':()=>confirm('移除 '+d+'？')&&save('remove',{domain:d})});
+ showEvidence();drawLearning();
+ const t=state.test;el('Result').textContent=t.pending?'測試中…':t.host?[t.host,t.exit_ip,t.country,t.latency_ms?t.latency_ms+' ms':'',t.exit_ip?'':t.reason].join(' '):'';
+}
+function drawLearning(){
+ if(!state)return;
+ el('Learning').replaceChildren();
+ const filter=el('Filter').value.trim().toLowerCase();
+ if(state.manual)line('Learning',state.manual[1]+' 偵測至 '+new Date(state.manual[0]*1000).toLocaleTimeString());
+ for(const [d,rows] of Object.entries(state.suggestions))for(const [id,r] of Object.entries(rows)){
+  if(route(d)||!(d+' '+(r.source||'')).includes(filter))continue;
+  line('Learning',d+' · '+label(id)+(r.source?' · 最近來源 '+r.source:'')+' · '+r.count+' 次 · '+new Date(r.last*1000).toLocaleString()+(Object.keys(rows).length>1?' · 可能共用':''),{'待加入':()=>stage(d,id),'忽略':()=>save('ignore',{domain:d})})
+ }
+}
+el('Filter').oninput=drawLearning;
+el('New').onclick=()=>state&&edit(null);el('Cancel').onclick=()=>{form.reset();form.hidden=true};
+f.mode.onchange=()=>{mode();if(f.mode.value==='pure')choose()};el('Search').oninput=nodes;el('Nodes').onchange=choose;el('Test').onclick=()=>save('test',{host:el('Nodes').value});
+form.onsubmit=e=>{e.preventDefault();const pure=f.mode.value==='pure';save('profile',{id:editing,name:f.title.value,mode:pure?'ipsec':f.mode.value,region:f.region.value,pure,host:pure?el('Nodes').value:f.host.value,port:f.port.value,remote:pure?'pointtoserver.com':f.remote.value,user:f.user.value,password:f.password.value,uri:f.uri.value})};
+el('Add').onclick=()=>{
+ const group=el('Group').value.trim(),id=el('Target').value,domains=el('Domains').value.toLowerCase().split(/[\s,，]+/).filter(Boolean);
+ if(groupEdit&&!group)return message('編輯期間須保留群組名稱。');
+ if(!group)return save('rules',{id,domains});
+ if(groupEdit&&groupEdit.version!==state.version)return message('設定已變更，請取消編輯後重開群組。');
+ const removed=groupEdit?.members.filter(d=>!domains.includes(d))||[];
+ if(confirm('儲存「'+group+'」到 '+label(id)+'？\n'+domains.join('\n')+(removed.length?'\n移除規則：'+removed.join('、'):'')))
+  save('group',{group,original:groupEdit?.name,id,domains})
+};
+el('Detect').onclick=()=>save('detect',{client:el('Client').value,id:el('Target').value});
+el('Stop').onclick=()=>save('stop');el('Clear').onclick=()=>confirm('清除所有學習紀錄？')&&save('clear');
+el('Reload').onclick=load;load();setInterval(()=>{if(root.offsetWidth&&!document.hidden)load()},10000);setInterval(()=>{if(!root.offsetWidth&&!document.hidden)load()},60000)
+})();
+</script>

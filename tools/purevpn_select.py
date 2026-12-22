@@ -98,6 +98,8 @@ def catalog():
         if not isinstance(item, dict):
             raise Reject('節點清單格式不正確。')
         profile, region, city, host = (item.get(key) for key in ('profile', 'region', 'city', 'hostname'))
+        if profile == 'custom':
+            continue  # Managed only through the dedicated region picker.
         if (not all(isinstance(value, str) for value in (profile, region, city, host)) or
                 region not in PROFILES.get(profile, ()) or not HOST.fullmatch(host) or
                 not city or len(city) > 80 or not city.isprintable() or (profile, host) in seen):

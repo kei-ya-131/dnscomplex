@@ -1,0 +1,24 @@
+[Unit]
+Description=dnscomplex regional DNS and VPN routing
+After=nftables.service dnscomplex-network-ready.service strongswan.service sing-box.service smartdns.service
+Wants=dnscomplex-network-ready.service
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/bin/python3 -B -u /opt/dnscomplex-regions/daemon.py
+RuntimeDirectory=dnscomplex-regions
+RuntimeDirectoryMode=0700
+StateDirectory=dnscomplex-regions
+StateDirectoryMode=0700
+UMask=0077
+Restart=always
+RestartSec=2
+KillMode=control-group
+TimeoutStopSec=10
+TasksMax=512
+MemoryMax=768M
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
